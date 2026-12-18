@@ -46,7 +46,8 @@ def _read_process_output(name, proc):
     """Background thread to read subprocess output."""
     for line in iter(proc.stdout.readline, ''):
         if line:
-            if name == "bridge" and _processes[name] is proc and "DYNAMIC TECHS GENERATED!" in line:
+            if (name == "bridge" and _processes[name] is proc
+                    and line.rstrip().endswith("[INFO] DYNAMIC TECHS GENERATED!")):
                 _generated.set()
             _process_logs[name].append(line.strip())
             # Keep last 200 lines
@@ -75,6 +76,14 @@ def find_stellaris_user_dir():
 
 def find_stellaris_game_dir():
     return _find_game_dir(require="exe")
+
+
+def _installable_dll():
+    """Only the player release ships a prebuilt DLL with the PROFILE handshake."""
+    dll, source = find_bridge_dll(SCRIPT_DIR)
+    if source == "prebuilt" and (DLL_DIR / "src").is_dir():
+        return None, None
+    return dll, source
 
 
 # =============================================================================
@@ -386,8 +395,12 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             if not profile:
                 self._json_response({"error": "Stellaris user directory not found"}, 400)
                 return
-            if self._bridge_running() and not _generated.is_set():
-                self._json_response({"error": "Wait for the bridge to finish generating AP techs."}, 409)
+            # A failed managed bridge can leave files from an earlier seed.
+            # Keep standalone launch available when no bridge was started here.
+            if _processes["bridge"] is not None and not _generated.is_set():
+                reason = ("Wait for the bridge to finish generating AP techs." if self._bridge_running()
+                          else "The bridge stopped before generation finished. Check its log and restart it.")
+                self._json_response({"error": reason}, 409)
                 return
             try:
                 monitor = LaunchMonitor(profile)
@@ -489,12 +502,21 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 with open(err, "r", encoding="utf-8", errors="replace") as f:
                     result["ap_errors"] = sum(1 for l in f if "ap_" in l.lower() or "archipelago" in l.lower())
 
-        if game_dir:
-            result["dll_installed"] = (game_dir / "version.dll").exists()
-
-        dll_build = SCRIPT_DIR / "dll" / "build" / "Release" / "version.dll"
-        result["dll_built"] = dll_build.exists()
-        result["dll_available"] = find_bridge_dll(SCRIPT_DIR)[0] is not None
+        dll, source = _installable_dll()
+        result["dll_built"] = source == "built"
+        result["dll_available"] = dll is not None
+        result["source_checkout"] = (DLL_DIR / "src").is_dir()
+        if not dll:
+            result["dll_problem"] = ("Build the matching DLL from source first." if result["source_checkout"]
+                                     else "The bundled DLL is missing. Re-extract the player release.")
+        elif game_dir and (game_dir / "version.dll").is_file():
+            try:
+                result["dll_installed"] = (game_dir / "version.dll").read_bytes() == dll.read_bytes()
+                if not result["dll_installed"]:
+                    result["dll_problem"] = ("Installed DLL differs from this build. Check the running DLL "
+                                             "with Test Pipe. Back it up before replacing it.")
+            except OSError as exc:
+                result["dll_problem"] = f"Cannot verify the installed DLL: {exc}"
 
         # Setup checklist inputs (see game_setup.py)
         result["python_deps_missing"] = game_setup.missing_python_deps()
@@ -566,6 +588,9 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             self._json_response({"error": str(e)}, 500)
 
     def _api_apply_config(self, body):
+        if game_setup.launcher_running() or self._bridge_running():
+            self._json_response({"error": "Close Stellaris, the launcher and bridge before applying changes."}, 400)
+            return
         try:
             config_data = json.loads(body)
             techs = config_data.get("techs", config_data)
@@ -576,6 +601,10 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 self._json_response({"error": "Dirs not found"}, 404)
                 return
 
+            problems = verify_mod(user_dir)
+            if problems:
+                self._json_response({"error": "Repair the mod first. " + "; ".join(problems)}, 400)
+                return
             # Save config
             config_path = user_dir / "ap_tech_config.json"
             config_path.write_text(json.dumps({
@@ -694,12 +723,15 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 
 
     def _api_build_dll(self):
+        if not (DLL_DIR / "src").is_dir():
+            self._json_response({"error": "The player release already includes the DLL. Use Install DLL."}, 400)
+            return
         build_dir = DLL_DIR / "build"
         build_dir.mkdir(exist_ok=True)
         try:
             # Configure
             r = subprocess.run(
-                ["cmake", "..", "-G", "Visual Studio 17 2022", "-A", "x64"],
+                ["cmake", "..", "-A", "x64"],
                 cwd=build_dir, capture_output=True, text=True, timeout=180
             )
             if r.returncode != 0:
@@ -719,7 +751,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._json_response({"error": "Build output not found"}, 500)
         except FileNotFoundError:
-            self._json_response({"error": "CMake not found. Install Visual Studio 2022 Build Tools."}, 500)
+            self._json_response({"error": "CMake not found. Install CMake and Visual Studio C++ Build Tools."}, 500)
         except subprocess.TimeoutExpired:
             self._json_response({"error": "Build timed out. Run 'python setup.py build-dll' from a terminal to see progress."}, 500)
         except Exception as e:
@@ -728,13 +760,12 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
     def _install_dll(self, *, automatic=False) -> dict:
         """Copy the bridge DLL next to stellaris.exe (shared by Install DLL
         and Set up everything). Returns a result dict."""
-        # A fresh local build takes priority; otherwise fall back to the
-        # prebuilt binary shipped in dll/prebuilt/ so players without
-        # CMake/Visual Studio can still install.
-        dll, source = find_bridge_dll(SCRIPT_DIR)
+        dll, source = _installable_dll()
         if not dll:
+            if (DLL_DIR / "src").is_dir():
+                return {"success": False, "error": "Build the matching DLL from source first."}
             return {"success": False,
-                    "error": "No DLL found (dll/prebuilt/version.dll missing and nothing built)."}
+                    "error": "The bundled DLL is missing. Re-extract the player release."}
         # The DLL loads next to stellaris.exe, so require the exe here —
         # a data-only directory would accept a dump folder the game
         # never launches from.
@@ -747,12 +778,9 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             dest = game_dir / "version.dll"
             if dest.exists() and dest.read_bytes() == dll.read_bytes():
                 return {"success": True, "path": str(dest), "source": source, "unchanged": True}
-            if automatic and source == "prebuilt":
-                if (DLL_DIR / "src").exists():
-                    return {"success": False, "error": "Build the matching DLL from source first."}
-                if dest.exists():
-                    return {"success": False, "error": "Kept the existing version.dll. Back it up and "
-                                                       "use Install DLL to replace it explicitly."}
+            if automatic and dest.exists():
+                return {"success": False, "error": "Kept the existing version.dll. Back it up and "
+                                                   "use Install DLL to replace it explicitly."}
             shutil.copy2(dll, dest)
             return {"success": True, "path": str(dest), "source": source}
         except PermissionError:
@@ -761,6 +789,9 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             return {"success": False, "error": str(e)}
 
     def _api_install_dll(self):
+        if game_setup.launcher_running():
+            self._json_response({"error": "Close Stellaris and the launcher before installing the DLL."}, 400)
+            return
         r = self._install_dll()
         self._json_response(r, 200 if r.get("success") else 500)
 
@@ -1432,7 +1463,7 @@ function App() {
       dll: !!status.dll_installed,
       logall: !!status.direct || lo.configured === true,
       launcher: status.direct ? !!status.load?.enabled : !!la.enabled,
-      lo, la, deps,
+      lo, la, missingDeps: deps,
     };
   })() : null;
   const allReady = checks && checks.deps && checks.mod && checks.dll && checks.logall && checks.launcher;
@@ -1474,14 +1505,14 @@ function App() {
             {!checks ? <div>Loading...</div> : (
               <div style={{display:"grid",gap:8}}>
                 <Check ok={checks.deps} label="Python packages"
-                  detail={checks.deps ? "websocket-client and pywin32 are installed" : "Missing: "+checks.deps.join(", ")}
+                  detail={checks.deps ? "Python dependencies installed" : "Missing: "+checks.missingDeps.join(", ")}
                   action={()=>doAction("Install packages","/api/install-deps",{method:"POST"})} actionLabel="Install" busy={loading["Install packages"]} />
                 <Check ok={checks.mod} label="Mod files in your Stellaris folder"
                   detail={checks.mod ? status.mod_files+" files in "+status.user_dir : (status.user_dir ? (status.mod_problems?.join(" · ") || "Not installed yet") : "Stellaris user folder not found — start Stellaris once so it is created")}
                   action={installMod} actionLabel="Install" busy={loading["Install Mod"]} />
                 <Check ok={checks.dll} label="Bridge DLL next to stellaris.exe"
-                  detail={checks.dll ? status.game_dir : (status.game_dir ? "Not installed yet (uses the prebuilt version.dll, no compiler needed)" : "Stellaris game folder not found — is it installed through Steam?")}
-                  action={()=>doAction("Install DLL","/api/install-dll",{method:"POST"})} actionLabel="Install" busy={loading["Install DLL"]} />
+                  detail={status.dll_problem || (checks.dll ? status.game_dir : (status.game_dir ? "Not installed yet" : "Stellaris game folder not found"))}
+                  action={status.dll_available && (()=>doAction("Install DLL","/api/install-dll",{method:"POST"}))} actionLabel="Install" busy={loading["Install DLL"]} />
                 {status.direct ? (
                   <Check ok={checks.launcher} label="Direct launch with -userdir and -logall"
                     detail={status.load?.error || "Selected in dlc_load.json. Steam and playsets are unchanged."} />
@@ -1520,7 +1551,7 @@ function App() {
                 <S val={status.user_dir ? "Found" : "Missing"} label="Stellaris User Dir" type={status.user_dir?"ok":"err"} />
                 <S val={status.game_dir ? "Found" : "Not Found"} label="Game Directory" type={status.game_dir?"ok":"warn"} />
                 <S val={status.mod_installed ? status.mod_files+" files" : "No"} label="Mod Installed" type={status.mod_installed?"ok":"warn"} />
-                <S val={status.dll_installed ? "Yes" : "No"} label="DLL Installed" type={status.dll_installed?"ok":"warn"} />
+                <S val={status.dll_installed ? "Yes" : "No"} label="DLL Matches Build" type={status.dll_installed?"ok":"warn"} />
                 <S val={status.websocket_lib ? "Yes" : "No"} label="WebSocket Lib" type={status.websocket_lib?"ok":"err"} />
                 <S val={status.config_exists ? status.config_randomized+"/"+status.config_total : "None"} label="Tech Config" type={status.config_exists?"ok":"warn"} />
                 <S val={status.dynamic_techs || 0} label="AP Techs Generated" type={status.dynamic_techs?"ok":"warn"} />
@@ -1557,10 +1588,10 @@ function App() {
           <div className="card">
             <h3>DLL</h3>
             <div className="actions" style={{flexWrap:"wrap"}}>
-              <button className="btn btn-primary" onClick={()=>doAction("Build DLL","/api/build-dll",{method:"POST"})} disabled={loading["Build DLL"]}>
+              {status?.source_checkout && <button className="btn btn-primary" onClick={()=>doAction("Build DLL","/api/build-dll",{method:"POST"})} disabled={loading["Build DLL"]}>
                 {loading["Build DLL"] ? "Building..." : "Build DLL"}
-              </button>
-              <button className="btn btn-success" onClick={()=>doAction("Install DLL","/api/install-dll",{method:"POST"})} disabled={loading["Install DLL"]}>
+              </button>}
+              <button className="btn btn-success" onClick={()=>doAction("Install DLL","/api/install-dll",{method:"POST"})} disabled={!status?.dll_available || loading["Install DLL"]}>
                 {loading["Install DLL"] ? "Installing..." : "Install DLL"}
               </button>
               <button className="btn btn-warn" onClick={testPipe} disabled={loading["Test Pipe"]}>
@@ -1568,7 +1599,8 @@ function App() {
               </button>
             </div>
             <div style={{fontSize:12,color:"#6880a0",marginTop:8}}>
-              Install DLL uses the prebuilt binary (no compiler needed); Build DLL rebuilds it from source and requires CMake + Visual Studio 2022.
+              {status?.source_checkout ? "Use Build DLL before Install DLL. Building requires CMake and Visual Studio C++ Build Tools."
+                : "Install DLL uses the binary bundled in the player release."}{" "}
               Test Pipe checks the DLL and game profile. It does not change your save.
             </div>
           </div>

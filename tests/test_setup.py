@@ -99,11 +99,42 @@ class SetupTest(unittest.TestCase):
         cli.cmd_install()
         self.assertFalse(self.dll.exists())
         self.assertIn("build-dll", self.output.getvalue())
+        with self.assertRaises(SystemExit):
+            cli.cmd_install_dll()
+        self.assertFalse(self.dll.exists())
         built = cli.DLL_DIR / "build/Release/version.dll"
         built.parent.mkdir(parents=True)
         built.write_bytes(b"local build")
         cli.cmd_install()
         self.assertEqual(self.dll.read_bytes(), b"local build")
+        built.write_bytes(b"another build")
+        cli.cmd_install()
+        self.assertEqual(self.dll.read_bytes(), b"local build")
+        cli.cmd_install_dll()
+        self.assertEqual(self.dll.read_bytes(), b"another build")
+
+    def test_release_packaging_requires_a_build(self):
+        from scripts import make_release
+
+        with (
+            patch.object(make_release, "REPO", cli.PROJECT_DIR),
+            patch.object(make_release, "make_apworld"),
+            patch.object(make_release, "make_full_package") as package,
+            patch.object(sys, "argv", ["make_release.py"]),
+        ):
+            with self.assertRaisesRegex(SystemExit, "build-dll"):
+                make_release.main()
+            sys.argv[1:] = ["--dll", str(self.prebuilt)]
+            with self.assertRaisesRegex(SystemExit, "prebuilt"):
+                make_release.main()
+            package.assert_not_called()
+            built = cli.DLL_DIR / "build/Release/version.dll"
+            built.parent.mkdir(parents=True)
+            built.write_bytes(b"local build")
+            for args in ([], ["--dll", str(built)]):
+                sys.argv[1:] = args
+                make_release.main()
+                self.assertEqual(package.call_args.args[-1], built)
 
     def test_generation_failure_stops_mock_instructions(self):
         generator = Mock()

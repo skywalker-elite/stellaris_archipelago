@@ -11,7 +11,8 @@ Produces, in dist/:
 Used by .github/workflows/release.yml and runnable locally:
     python scripts/make_release.py [--version v0.1.0] [--dll path/to/version.dll]
 
-The DLL defaults to the freshest available (local build, else prebuilt).
+Defaults to the local Release build. The checked-in prebuilt DLL predates
+the profile handshake and cannot be used to produce a player release.
 """
 
 import argparse
@@ -86,18 +87,17 @@ def main():
     parser = argparse.ArgumentParser(description="Build release artifacts")
     parser.add_argument("--version", default=os.environ.get("GITHUB_REF_NAME", "dev"),
                         help="Version label (defaults to the git tag in CI)")
-    parser.add_argument("--dll", type=Path, default=None,
-                        help="version.dll to package (default: freshest available)")
+    parser.add_argument("--dll", type=Path, default=REPO / "dll/build/Release/version.dll",
+                        help="version.dll to package (default: local Release build)")
     args = parser.parse_args()
 
     dll = args.dll
-    if dll is None:
-        sys.path.insert(0, str(REPO / "client"))
-        from ap_paths import find_bridge_dll
-        dll, source = find_bridge_dll(REPO)
-        if not dll:
-            sys.exit("No version.dll found — build it first (python setup.py build-dll)")
-        print(f"Packaging DLL: {dll} ({source})")
+    if not dll.is_file():
+        sys.exit(f"No DLL at {dll}. Run python setup.py build-dll first.")
+    prebuilt = REPO / "dll/prebuilt/version.dll"
+    if prebuilt.is_file() and dll.samefile(prebuilt):
+        sys.exit("The checked-in prebuilt DLL lacks the profile handshake. Rebuild from source.")
+    print(f"Packaging DLL: {dll}")
 
     dist = REPO / "dist"
     dist.mkdir(exist_ok=True)

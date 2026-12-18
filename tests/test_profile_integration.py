@@ -1,9 +1,11 @@
 """Exercise the dashboard and bridge against a disposable Stellaris profile."""
 
+import io
 import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -92,13 +94,70 @@ class ProfileIntegrationTest(unittest.TestCase):
         handler = object.__new__(dashboard.DashboardHandler)
         handler.path = "/api/launch-game"
         handler._json_response = Mock()
+        bridge = Mock()
         with (
-            patch.object(handler, "_bridge_running", return_value=True),
-            patch.object(game_setup, "launch_stellaris") as launch,
+            patch.dict(dashboard._processes, bridge=bridge),
+            patch.dict(dashboard._process_logs, bridge=[]),
+            patch.object(dashboard, "_generated", threading.Event()),
+            patch.object(game_setup, "launch_stellaris", return_value={"success": False}) as launch,
         ):
+            bridge.stdout = io.StringIO("[INFO] [chat] DYNAMIC TECHS GENERATED!\n")
+            dashboard._read_process_output("bridge", bridge)
+            for exit_code in (None, 0, 1):
+                bridge.poll.return_value = exit_code
+                handler.do_POST()
+                launch.assert_not_called()
+                self.assertEqual(handler._json_response.call_args.args[1], 409)
+            bridge.poll.return_value = None
+            bridge.stdout = io.StringIO("[INFO] DYNAMIC TECHS GENERATED!\n")
+            dashboard._read_process_output("bridge", bridge)
             handler.do_POST()
-        launch.assert_not_called()
-        self.assertEqual(handler._json_response.call_args.args[1], 409)
+            launch.assert_called_once_with(self.profile)
+
+    def test_apply_requires_a_complete_inactive_installation(self):
+        handler = object.__new__(dashboard.DashboardHandler)
+        handler._json_response = Mock()
+        with (
+            patch.object(game_setup, "launcher_running", return_value=False) as running,
+            patch.object(dashboard, "_find_game_dir", return_value=self.profile),
+        ):
+            handler._api_apply_config("{}")
+            self.assertIn("Repair", handler._json_response.call_args.args[0]["error"])
+            install_mod(ROOT / "mod-install", self.profile)
+            running.return_value = True
+            handler._api_apply_config("{}")
+            self.assertIn("Close", handler._json_response.call_args.args[0]["error"])
+        self.assertFalse((self.profile / "ap_tech_config.json").exists())
+
+    def test_source_checkout_rejects_legacy_prebuilt_even_if_installed(self):
+        handler = object.__new__(dashboard.DashboardHandler)
+        handler._json_response = Mock()
+        package = self.profile / "package"
+        (package / "dll/src").mkdir(parents=True)
+        candidate = package / "dll/prebuilt/version.dll"
+        candidate.parent.mkdir()
+        candidate.write_bytes(b"legacy")
+        installed = self.profile / "version.dll"
+        with (
+            patch.multiple(dashboard, SCRIPT_DIR=package, DLL_DIR=package / "dll"),
+            patch.object(dashboard, "_find_game_dir", return_value=self.profile),
+        ):
+            self.assertFalse(handler._install_dll()["success"])
+            self.assertFalse(installed.exists())
+            installed.write_bytes(candidate.read_bytes())
+            self.assertFalse(handler._install_dll(automatic=True)["success"])
+            handler._api_status()
+            status = handler._json_response.call_args.args[0]
+            self.assertFalse(status["dll_installed"])
+            self.assertIn("Build", status["dll_problem"])
+            built = package / "dll/build/Release/version.dll"
+            built.parent.mkdir(parents=True)
+            built.write_bytes(b"current")
+            self.assertFalse(handler._install_dll(automatic=True)["success"])
+            self.assertEqual(installed.read_bytes(), b"legacy")
+            self.assertTrue(handler._install_dll()["success"])
+            handler._api_status()
+            self.assertTrue(handler._json_response.call_args.args[0]["dll_installed"])
 
     def test_setup_does_not_replace_a_custom_build_with_a_prebuilt(self):
         installed = self.profile / "version.dll"
@@ -107,11 +166,14 @@ class ProfileIntegrationTest(unittest.TestCase):
         candidate.write_bytes(b"prebuilt")
         handler = object.__new__(dashboard.DashboardHandler)
         with (
+            patch.object(dashboard, "DLL_DIR", self.profile / "package/dll"),
             patch.object(dashboard, "find_bridge_dll", return_value=(candidate, "prebuilt")),
             patch.object(dashboard, "_find_game_dir", return_value=self.profile),
         ):
             self.assertFalse(handler._install_dll(automatic=True)["success"])
             self.assertEqual(installed.read_bytes(), b"custom build")
+            self.assertTrue(handler._install_dll()["success"])
+            self.assertEqual(installed.read_bytes(), b"prebuilt")
 
     def test_check_reports_original_location_id(self):
         bridge = StellarisAPBridge("localhost", "Stellaris")

@@ -100,9 +100,7 @@ def _ensure_python_deps() -> bool:
 
 
 def _install_dll_step(*, explicit: bool = False) -> bool:
-    """Copy the bridge DLL next to stellaris.exe. Prefers a fresh local
-    build, falls back to the prebuilt binary shipped in dll/prebuilt/.
-    Returns True if the DLL is in place."""
+    """Install a local build or the matching DLL in a player release."""
     from ap_paths import find_bridge_dll
     game_dir = find_stellaris_game_dir()
     if not game_dir:
@@ -121,14 +119,13 @@ def _install_dll_step(*, explicit: bool = False) -> bool:
         if source == "prebuilt" and (DLL_DIR / "src").is_dir():
             print("  Source checkout: run python setup.py build-dll for the matching "
                   "profile protocol. The checked-in prebuilt DLL predates it.")
-            if not explicit:
-                print("  DLL: leaving the game directory unchanged.")
-                return False
+            print("  DLL: leaving the game directory unchanged.")
+            return False
         if dest.exists():
             if dest.read_bytes() == dll.read_bytes():
                 print(f"  DLL: already up to date at {dest}")
                 return True
-            if source == "prebuilt" and not explicit:
+            if not explicit:
                 print(f"  DLL: keeping the different version.dll at {dest}. Back it up and run "
                       "python setup.py install-dll only if you intend to replace it.")
                 return False
@@ -235,11 +232,7 @@ def cmd_build_dll():
 
 
 def cmd_install_dll():
-    """Copy the bridge DLL to the Stellaris game folder.
-
-    Prefers a fresh local build (dll/build/Release), falls back to the
-    prebuilt binary in dll/prebuilt/ so no compiler is required.
-    """
+    """Explicitly install a local build or a player release's bundled DLL."""
     _require_closed()
     if not _install_dll_step(explicit=True):
         raise SystemExit(1)
@@ -495,8 +488,8 @@ def cmd_status():
     if game_dir:
         print(f"  Game dir:  {game_dir}")
         dll = game_dir / "version.dll"
-        if dll.exists():
-            print(f"  DLL:       installed ({dll.stat().st_size} bytes)")
+        if dll.is_file():
+            print(f"  DLL:       present ({dll.stat().st_size} bytes)")
         else:
             print(f"  DLL:       NOT installed")
     else:
@@ -509,7 +502,7 @@ def cmd_status():
         print(f"  DLL source: {dll_src} ({source})")
         if source == "prebuilt" and (DLL_DIR / "src").is_dir():
             print("  Source checkout: run python setup.py build-dll for the matching profile protocol.")
-        if game_dir and dll.is_file() and dll.read_bytes() != dll_src.read_bytes():
+        elif game_dir and dll.is_file() and dll.read_bytes() != dll_src.read_bytes():
             print("  Note: installed DLL differs from this build. Check the running DLL before playing.")
     else:
         print(f"  DLL source: none (dll/prebuilt/version.dll missing and none built)")
