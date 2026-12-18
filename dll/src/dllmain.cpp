@@ -3,17 +3,18 @@
 #include "console.h"
 #include "logging.h"
 #include <windows.h>
+#include <atomic>
 
 static const char* BRIDGE_VERSION = "0.5";
 
 static volatile LONG g_init_started = 0;
-static HWND g_gameWindow = nullptr;
+static std::atomic<HWND> g_gameWindow{nullptr};
 static WNDPROC g_originalWndProc = nullptr;
 static const UINT_PTR AP_TIMER_ID = 0xAB01;
-static const UINT AP_TICK_MS = 200;
+static const UINT ENGINE_TICK_MS = 200, INPUT_TICK_MS = 30;
 
 // Custom window message used by bridge.cpp (running on the pipe server
-// thread) to ask the game thread to drain the command queue. SendMessage
+// thread) to ask the game thread to drain the Phase 2 queue. SendMessage
 // from another thread blocks the caller until WndProc returns, so we get
 // a synchronous "do this on the right thread and tell me the count" call.
 // Without this, FLUSH used to call console_process_queue() directly from
@@ -36,19 +37,27 @@ static LRESULT CALLBACK AP_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             s_firstTick = false;
             ap_log("Bridge: first WM_TIMER tick received — subclass is live");
         }
-        bridge_tick();
+        console_process_queue(hwnd, true);
         return 0;
     }
     if (msg == WM_AP_FLUSH) {
-        return (LRESULT)console_process_queue();
+        return (LRESULT)console_process_queue(hwnd, false);
     }
+    if (msg == WM_DESTROY) {
+        console_stop();
+        KillTimer(hwnd, AP_TIMER_ID);
+        g_gameWindow = nullptr;
+    }
+    console_observe_input(msg, wp, lp);
     return g_windowIsUnicode
         ? CallWindowProcW(g_originalWndProc, hwnd, msg, wp, lp)
         : CallWindowProcA(g_originalWndProc, hwnd, msg, wp, lp);
 }
 
 int dispatch_flush_on_game_thread(DWORD timeout_ms) {
-    HWND hwnd = g_gameWindow;
+    // Phase 1 returns immediately. Only its timer may advance input.
+    if (!console_is_direct() || !console_is_ready()) return -1;
+    HWND hwnd = g_gameWindow.load();
     if (!hwnd) {
         ap_log("Bridge: dispatch_flush requested but no game window yet — "
                "commands stay queued");
@@ -95,16 +104,14 @@ static BOOL CALLBACK find_game_window(HWND hwnd, LPARAM lParam) {
 }
 
 static HWND wait_for_game_window() {
-    // Prefer the window titled "Stellaris". If the title ever changes
-    // (localisation, a version suffix the strstr still catches, a rename)
-    // accept any visible top-level window of ours after a grace period
-    // rather than never hooking at all.
+    // Preserve the Phase 2 fallback for renamed windows. Phase 1 must
+    // never send keyboard input to arbitrary splash or helper windows.
     const int TOTAL_WAIT_MS = 120000, FALLBACK_AFTER_MS = 20000, STEP_MS = 500;
     for (int waited = 0; waited < TOTAL_WAIT_MS; waited += STEP_MS) {
         WindowSearch s;
         EnumWindows(find_game_window, (LPARAM)&s);
         if (s.titled) return s.titled;
-        if (s.fallback && waited >= FALLBACK_AFTER_MS) {
+        if (console_is_direct() && s.fallback && waited >= FALLBACK_AFTER_MS) {
             char title[256] = {}; GetWindowTextA(s.fallback, title, sizeof(title));
             ap_log("Deferred init: no window titled 'Stellaris' after %ds; using '%s'",
                    waited / 1000, title);
@@ -126,8 +133,7 @@ static DWORD deferred_init_body() {
     bridge_start();
     ap_log("Deferred init: waiting for game window...");
     HWND hwnd = wait_for_game_window();
-    if (!hwnd) { ap_log("Deferred init: game window not found after 120s"); return 1; }
-    g_gameWindow = hwnd;
+    if (!hwnd) { console_stop(); ap_log("Deferred init: game window not found after 120s"); return 1; }
 
     char cls[256] = {}; GetClassNameA(hwnd, cls, sizeof(cls));
     char title[256] = {}; GetWindowTextA(hwnd, title, sizeof(title));
@@ -147,32 +153,27 @@ static DWORD deferred_init_body() {
     DWORD err = GetLastError();
     g_originalWndProc = (WNDPROC)prev;
 
-    if (!prev && err != 0) {
-        // Real failure. Without the subclass, neither WM_TIMER ticks
-        // nor WM_AP_FLUSH dispatches will reach our handler, and the
-        // command queue will never drain. Bridge effects are silently
-        // lost.
-        ap_log("Deferred init: FAILED to subclass WndProc — "
-               "GetLastError=%lu (0x%08lX)", err, err);
-        ap_log("Deferred init: queue draining is BROKEN — bridge effects "
-               "will be queued but never executed");
-        g_gameWindow = nullptr;
+    if (!prev) {
+        console_stop();
+        ap_log("Deferred init: FAILED to subclass WndProc, error=%lu. Queue disabled.", err);
         return 2;
     }
-    if (!prev) {
-        ap_log("Deferred init: WARNING — SetWindowLongPtr returned 0 with "
-               "no error. Subclass may not be fully installed.");
-    }
-
-    UINT_PTR timerId = SetTimer(hwnd, AP_TIMER_ID, AP_TICK_MS, nullptr);
+    g_gameWindow = hwnd; // publish only once the window subclass is installed
+    const UINT interval = console_is_direct() ? ENGINE_TICK_MS : INPUT_TICK_MS;
+    UINT_PTR timerId = SetTimer(hwnd, AP_TIMER_ID, interval, nullptr);
     if (timerId == 0) {
         ap_log("Deferred init: SetTimer FAILED — GetLastError=%lu",
                GetLastError());
+        if (!console_is_direct()) {
+            console_stop();
+            ap_log("Deferred init: Phase 1 needs the window timer. Input disabled.");
+            return 3;
+        }
         ap_log("Deferred init: timer-driven queue drain BROKEN — only "
                "FLUSH dispatch will work");
     } else {
         ap_log("Deferred init: WndProc subclassed and %dms timer armed",
-               AP_TICK_MS);
+               interval);
     }
     ap_log("Deferred init: complete — bridge is operational (%s)", console_status().c_str());
     return 0;
@@ -224,6 +225,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         // FreeLibrary path (never happens for a load-time version.dll
         // proxy, but be correct anyway): best-effort teardown.
         ap_log("Shutting down...");
+        console_stop();
         bridge_stop();
         if (g_gameWindow) {
             KillTimer(g_gameWindow, AP_TIMER_ID);

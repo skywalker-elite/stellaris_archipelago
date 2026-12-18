@@ -1,8 +1,8 @@
 # DLL Bridge Architecture
 
 Proxy DLL (version.dll) loaded into stellaris.exe. Provides a named pipe
-server for the Python client to send console commands, and executes them
-on the game's main thread.
+server for commands from the Python client. The window procedure runs
+engine calls or advances a nonblocking keyboard sequence.
 
 ## Initialization
 
@@ -15,11 +15,11 @@ on the game's main thread.
    FALSE/0 instead of aborting the game.
 3. Deferred thread (after 3 s, wrapped in SEH so a fault is logged):
    console_init → bridge_start → find the game window → subclass its
-   WndProc and arm a 200 ms timer.
+   WndProc and arm a timer (200 ms for Phase 2, 30 ms for Phase 1).
 
 Window discovery prefers the visible top-level window titled "Stellaris";
-after 20 s it accepts any visible non-console top-level window of the
-process so a title change can't silently disable the bridge.
+only Phase 2 may fall back to another visible top-level window of the
+same process after 20 s. Phase 1 requires a matching title.
 
 ## Command Execution
 
@@ -53,14 +53,24 @@ the batch is never re-queued (the same command would throw again).
 
 ### Phase 1 — SendInput Fallback
 
-If Phase 2 is unavailable:
+The DLL resolves the game's explicit `-userdir` or uses the Documents known
+folder. Invalid explicit paths disable Phase 1. Keep Stellaris foregrounded
+with the console closed and avoid typing during input. A timer advances a
+single FIFO batch one step at a time, returning to the message pump between
+grave, backspace, `run ap_bridge_commands.txt`, Enter and grave. Neither
+FLUSH nor disconnect bypasses this sequence. The DLL replaces the command
+file after a successful write and close, and leaves it alone until the
+batch finishes. Failed writes back off for 1, 2, 4, 8 and 16 s.
 
-1. Commands are written to `ap_bridge_commands.txt` in the user dir
-2. Alt-key trick for reliable SetForegroundWindow
-3. SendInput: grave → backspace → "run ap_bridge_commands.txt" → Enter → grave
-4. Previous foreground window restored; failures back off exponentially
-
-Visible and fragile, but survives engine updates.
+Before starting, background or minimized windows and held modifiers defer
+delivery without forcing focus. The DLL checks focus again before each
+SendInput and tracks grave keydowns seen by the window. It cannot read
+Stellaris's internal console state. SendInput is global and focus can
+still change during a system call. Interrupted input, missing toggles,
+long mid-sequence stalls and exhausted write retries stop delivery for
+the session. Check the in-game result and the DLL log before restarting.
+A second batch cannot overtake or replay the interrupted one. Destroying
+the window disarms the timer.
 
 ## Protocol
 
@@ -69,10 +79,17 @@ EFFECT <script>     → OK                       (queued as "effect <script>")
 EVENT <id>          → OK                       (queued as "event <id>")
 RAW <command>       → OK
 BATCH <a>|<b>|<c>   → OK BATCH 3
-FLUSH               → OK FLUSHED <n>           (-1 = still queued; the timer will run it)
+FLUSH               → OK FLUSHED <n>           (-1 = deferred or unavailable)
 PING                → PONG READY | PONG NOT_READY
-STATUS              → STATUS mode=phase2|phase1|none ready=1 queued=0 executed=12 failed=0
+PROFILE             → PROFILE <game user directory in UTF-8>
+STATUS              → STATUS mode=phase2|phase1|none ready=1 queued=0 executed=12 failed=0 submitted=0
 ```
+
+In Phase 1, `submitted` counts commands sent via simulated input.
+`executed` counts successful direct engine calls only. Neither counter
+confirms an effect in the save. The Python bridge still persists processed
+indices after pipe acceptance. A failed or deferred batch may therefore
+lose items. Blind replay risks duplicate grants.
 
 The Python client (`client/pipe_client.py`) exposes STATUS as
 `PipeClient.status()`. The bridge logs the mode once per game session and
@@ -102,9 +119,9 @@ cmake --build build --config Release
 # with tests
 cmake -B build-test -S . -A x64 -DBUILD_TESTING=ON
 cmake --build build-test --config Release
-build-test\Release\scanner_test.exe            # pattern scanner unit test
+ctest --test-dir build-test -C Release --output-on-failure
 python ..\scripts\check_dll_pipe.py            # pipe protocol via a host process
 ```
 
-Refresh `prebuilt/version.dll` from `build/Release/version.dll` after
-any change under `src/`.
+Use a fresh source build for these tests. The checked-in prebuilt DLL
+may predate these changes. Follow the release workflow for distribution.

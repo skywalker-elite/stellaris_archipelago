@@ -19,11 +19,10 @@
 #include "logging.h"
 #include "scanner.h"
 #include <windows.h>
-#include <shlobj.h>
-#include <queue>
+#include "phase1.h"
+#include "user_dir.h"
 #include <mutex>
 #include <atomic>
-#include <fstream>
 #include <filesystem>
 
 namespace fs = std::filesystem;
@@ -100,116 +99,69 @@ static const char* PAT_STRING_DESTRUCT =
     "74 ??";            // JZ short (skip free if shared)
 
 // =========================================================================
-// Phase 1: SendInput fallback (original implementation)
+// Phase 1: nonblocking keyboard fallback
 // =========================================================================
 
-static const WORD SC_GRAVE = 0x29, SC_ENTER = 0x1C, SC_BACKSPACE = 0x0E;
-static fs::path g_userDir;
-static const char* CMD_FILENAME = "ap_bridge_commands.txt";
-
-static void send_scan_key(WORD sc, bool up = false) {
-    INPUT inp = {};
-    inp.type = INPUT_KEYBOARD;
-    inp.ki.wScan = sc;
-    inp.ki.dwFlags = KEYEVENTF_SCANCODE | (up ? KEYEVENTF_KEYUP : 0);
-    SendInput(1, &inp, sizeof(INPUT));
-}
-static void press_scancode(WORD sc) { send_scan_key(sc, false); send_scan_key(sc, true); }
-
-static void type_unicode_string(const std::string& text) {
-    std::vector<INPUT> events;
-    events.reserve(text.size() * 2);
-    for (char ch : text) {
-        INPUT d = {}, u = {};
-        d.type = u.type = INPUT_KEYBOARD;
-        d.ki.wScan = u.ki.wScan = (WORD)ch;
-        d.ki.dwFlags = KEYEVENTF_UNICODE;
-        u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        events.push_back(d);
-        events.push_back(u);
-    }
-    if (!events.empty()) SendInput((UINT)events.size(), events.data(), sizeof(INPUT));
-}
+static fs::path g_userDir; // immutable once console_init returns, before bridge_start
+static phase1::Delivery g_delivery;
+static constexpr WORD SC_GRAVE = 0x29, SC_ENTER = 0x1C, SC_BACKSPACE = 0x0E;
+static constexpr ULONG_PTR INPUT_TAG = 0x41504252;
+static constexpr char CMD_FILENAME[] = "ap_bridge_commands.txt";
 
 static bool write_command_file(const std::vector<std::string>& commands) {
-    fs::path filepath = g_userDir / CMD_FILENAME;
-    std::ofstream ofs(filepath, std::ios::trunc);
-    if (!ofs.is_open()) {
-        ap_log("Console: failed to write %s", filepath.string().c_str());
-        return false;
-    }
-    for (const auto& cmd : commands) ofs << cmd << "\n";
-    ofs.close();
-    return true;
-}
-
-static bool find_user_dir() {
-    PWSTR docs = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs))) {
-        ap_log("Console: SHGetKnownFolderPath failed");
-        return false;
-    }
-    g_userDir = fs::path(docs) / "Paradox Interactive" / "Stellaris";
-    CoTaskMemFree(docs);
-    if (!fs::exists(g_userDir)) {
-        ap_log("Console: user dir not found: %s", g_userDir.string().c_str());
+    const fs::path path = g_userDir / CMD_FILENAME;
+    if (!phase1::write_commands(path, commands)) {
+        ap_log("Console: could not write %s", path.u8string().c_str());
         return false;
     }
     return true;
 }
 
-static bool phase1_execute_batch(const std::vector<std::string>& commands) {
-    if (commands.empty()) return true;
-    if (!write_command_file(commands)) return false;
-
-    HWND fg = GetForegroundWindow();
-    HWND game = nullptr;
-    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
-        DWORD pid; GetWindowThreadProcessId(hwnd, &pid);
-        if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return TRUE;
-        char title[256]; GetWindowTextA(hwnd, title, sizeof(title));
-        if (strstr(title, "Stellaris")) {
-            char cls[256]; GetClassNameA(hwnd, cls, sizeof(cls));
-            if (strcmp(cls, "ConsoleWindowClass") != 0) {
-                *reinterpret_cast<HWND*>(lp) = hwnd;
-                return FALSE;
-            }
-        }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&game));
-
-    if (!game) { ap_log("Console: WARNING — game window not found"); return false; }
-
-    static const int CONSOLE_OPEN_MS = 150, BACKSPACE_MS = 30,
-                     POST_TYPE_MS = 30, POST_ENTER_MS = 80, CONSOLE_CLOSE_MS = 80;
-
-    keybd_event(VK_MENU, 0, 0, 0);
-    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
-    SetForegroundWindow(game);
-    Sleep(80);
-    if (GetForegroundWindow() != game) {
-        keybd_event(VK_MENU, 0, 0, 0);
-        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
-        BringWindowToTop(game);
-        SetForegroundWindow(game);
-        Sleep(80);
+static bool focused(HWND window) {
+    if (!IsWindowVisible(window) || IsIconic(window) || !IsWindowEnabled(window)) return false;
+    for (int key : {VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN}) {
+        if (GetAsyncKeyState(key) & 0x8000) return false;
     }
-    if (GetForegroundWindow() != game) {
-        ap_log("Console: ERROR — could not focus game");
+    return GetFocus() == window && GetForegroundWindow() == window;
+}
+
+static bool send_step(HWND window, phase1::Step step) {
+    std::vector<INPUT> events;
+    auto key = [&](WORD code, DWORD flags) {
+        INPUT event{};
+        event.type = INPUT_KEYBOARD;
+        event.ki.wScan = code;
+        event.ki.dwExtraInfo = INPUT_TAG;
+        event.ki.dwFlags = flags;
+        events.push_back(event);
+        event.ki.dwFlags |= KEYEVENTF_KEYUP;
+        events.push_back(event);
+    };
+    if (step == phase1::Step::Type) {
+        for (char ch : std::string("run ") + CMD_FILENAME) key(ch, KEYEVENTF_UNICODE);
+    } else {
+        key(step == phase1::Step::Enter ? SC_ENTER :
+            step == phase1::Step::Clear ? SC_BACKSPACE : SC_GRAVE, KEYEVENTF_SCANCODE);
+    }
+    if (!focused(window)) return false;
+    const UINT sent = SendInput(static_cast<UINT>(events.size()), events.data(), sizeof(INPUT));
+    if (sent != events.size()) {
+        ap_log("Console: SendInput inserted %u/%zu events, error=%lu", sent, events.size(), GetLastError());
         return false;
     }
-
-    press_scancode(SC_GRAVE); Sleep(CONSOLE_OPEN_MS);
-    press_scancode(SC_BACKSPACE); Sleep(BACKSPACE_MS);
-    type_unicode_string(std::string("run ") + CMD_FILENAME); Sleep(POST_TYPE_MS);
-    press_scancode(SC_ENTER); Sleep(POST_ENTER_MS);
-    press_scancode(SC_GRAVE); Sleep(CONSOLE_CLOSE_MS);
-
-    if (fg && fg != game) SetForegroundWindow(fg);
-    ap_log("Console: Phase 1 — executed batch of %zu command(s) via SendInput",
-           commands.size());
-    g_executed += (long)commands.size();
     return true;
+}
+
+void console_observe_input(UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_phase2_ready) return;
+    if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !wp) ||
+        (msg == WM_SIZE && wp == SIZE_MINIMIZED)) {
+        g_delivery.interrupt();
+    }
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        if (GetMessageExtraInfo() != INPUT_TAG) g_delivery.interrupt();
+        if (((lp >> 16) & 0xff) == SC_GRAVE && !(lp & (1L << 30))) g_delivery.toggle();
+    }
 }
 
 // =========================================================================
@@ -289,7 +241,7 @@ static bool phase2_selftest() {
     return true;
 }
 
-static bool phase2_execute_batch(const std::vector<std::string>& commands) {
+static void phase2_execute_batch(const std::vector<std::string>& commands) {
     int succeeded = 0;
     int crashed = 0;
     for (const auto& cmd : commands) {
@@ -320,24 +272,19 @@ static bool phase2_execute_batch(const std::vector<std::string>& commands) {
     ap_log("Console: Phase 2 — executed %d/%zu command(s) directly%s",
            succeeded, commands.size(),
            crashed ? " (some commands triggered exceptions, see above)" : "");
-    // ALWAYS return true. The retry-on-failure logic in console_process_queue
-    // was designed for Phase 1's SendInput failures (couldn't focus the game
-    // window, etc.) which are genuinely transient. Phase 2 "failures" are
-    // SEH-caught access violations from ExecuteCommand — these are NOT
-    // transient. The same command in the same game state will crash
-    // identically every tick. Re-queuing produces a 5Hz infinite loop of
-    // exceptions until the bridge happens to send a different command or
-    // the game state changes. The bridge owns the decision to re-send.
-    return true;
+    // A caught engine exception must never trigger automatic replay.
 }
 
 // =========================================================================
-// Shared command queue
+// Shared command queue. The pipe thread only appends. One window thread owns
+// all drains, including every step of a Phase 1 batch.
 // =========================================================================
 
-static std::queue<std::string> g_commandQueue;
+static std::vector<std::string> g_commandQueue;
 static std::mutex g_queueMutex;
-static std::atomic<bool> g_executing{false}, g_ready{false};
+static std::atomic<bool> g_ready{false};
+static std::atomic<long> g_submitted{0};
+static std::atomic<size_t> g_inFlight{0};
 
 // =========================================================================
 // Public interface
@@ -374,89 +321,95 @@ bool console_init() {
         if (!g_phase2_ready) ap_log("Console: falling back to Phase 1 (SendInput)");
     }
 
-    // Phase 1 setup (needed as fallback, or as primary if Phase 2 failed)
-    if (!g_phase2_ready) {
-        if (!find_user_dir()) {
-            ap_log("Console: Phase 1 init failed (no user dir)");
-            return false;
-        }
+    std::string error;
+    if (!resolve_user_dir(g_userDir, error)) {
+        g_userDir.clear();
+        ap_log("Console: user directory unavailable: %s", error.c_str());
+        if (!g_phase2_ready) return false;
+    } else {
+        ap_log("Console: game user directory: %s", g_userDir.u8string().c_str());
     }
-
     g_ready = true;
     return true;
 }
 
 bool console_is_ready() { return g_ready; }
+bool console_is_direct() { return g_phase2_ready; }
+fs::path console_user_dir() { return g_userDir; }
+void console_stop() { g_ready = false; }
 
 std::string console_status() {
-    size_t queued;
-    {
-        std::lock_guard<std::mutex> lock(g_queueMutex);
-        queued = g_commandQueue.size();
-    }
+    std::lock_guard<std::mutex> lock(g_queueMutex);
     const char* mode = !g_ready ? "none" : (g_phase2_ready ? "phase2" : "phase1");
-    char buf[160];
-    snprintf(buf, sizeof(buf), "mode=%s ready=%d queued=%zu executed=%ld failed=%ld",
-             mode, g_ready ? 1 : 0, queued, g_executed.load(), g_failed.load());
+    char buf[192];
+    snprintf(buf, sizeof(buf), "mode=%s ready=%d queued=%zu executed=%ld failed=%ld submitted=%ld",
+             mode, g_ready ? 1 : 0, g_commandQueue.size() + g_inFlight.load(),
+             g_executed.load(), g_failed.load(), g_submitted.load());
     return buf;
 }
 
-void console_queue_command(const std::string& command) {
+bool console_queue_commands(const std::vector<std::string>& commands) {
     std::lock_guard<std::mutex> lock(g_queueMutex);
-    g_commandQueue.push(command);
-    ap_log("Console: queued: %s", command.c_str());
+    if (!g_ready) return false;
+    g_commandQueue.insert(g_commandQueue.end(), commands.begin(), commands.end());
+    return true;
 }
 
-bool console_execute_batch(const std::vector<std::string>& commands) {
-    if (commands.empty()) return true;
+static int advance_input(HWND window) {
+    if (!g_delivery.active()) {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        if (g_commandQueue.empty()) return 0;
+        g_inFlight = g_commandQueue.size();
+        g_delivery.take(g_commandQueue);
+    }
+    const int count = static_cast<int>(g_inFlight.load());
+    const auto result = g_delivery.tick(GetTickCount64(),
+        [window] { return focused(window); }, write_command_file,
+        [window](phase1::Step step) { return send_step(window, step); });
+    switch (result) {
+    case phase1::Result::Pending:
+        break;
+    case phase1::Result::Retry:
+        ap_log("Console: retrying command file with backoff. No input sent");
+        break;
+    case phase1::Result::Submitted:
+        g_submitted += count;
+        g_inFlight = 0;
+        ap_log("Console: Phase 1 submitted %d command(s). Execution unverified", count);
+        return count;
+    case phase1::Result::WriteFailed:
+    case phase1::Result::Interrupted:
+        console_stop();
+        g_failed += count;
+        g_inFlight = 0;
+        ap_log("Console: Phase 1 stopped (%s). Check %d command(s) in game before restarting. "
+               "No automatic replay.", result == phase1::Result::WriteFailed
+               ? "command file unavailable" : "input interrupted or ambiguous", count);
+        break;
+    }
+    return 0;
+}
 
+int console_process_queue(HWND window, bool timer) {
+    if (!g_ready || !may_drain(g_phase2_ready, timer,
+            GetWindowThreadProcessId(window, nullptr), GetCurrentThreadId())) return 0;
+
+    // Engine calls can pump nested window messages. Never drain recursively.
+    static bool executing = false;
+    if (executing) return 0;
+    executing = true;
+    int count = 0;
     if (g_phase2_ready) {
-        return phase2_execute_batch(commands);
-    } else {
-        return phase1_execute_batch(commands);
-    }
-}
-
-// Consecutive execution failures and the next tick we're allowed to
-// retry at. Without backoff, a persistent failure (e.g. Phase 1 can't
-// focus a backgrounded game) retried every 200ms WM_TIMER tick spams
-// SendInput keystrokes into whatever app IS focused, 5 times a second.
-static int g_failStreak = 0;
-static ULONGLONG g_nextRetryTick = 0;
-
-int console_process_queue() {
-    if (!g_ready || g_executing) return 0;
-    if (g_failStreak > 0 && GetTickCount64() < g_nextRetryTick) return 0;
-    std::vector<std::string> batch;
-    {
-        std::lock_guard<std::mutex> lock(g_queueMutex);
-        while (!g_commandQueue.empty()) {
-            batch.push_back(g_commandQueue.front());
-            g_commandQueue.pop();
+        std::vector<std::string> batch;
+        {
+            std::lock_guard<std::mutex> lock(g_queueMutex);
+            batch.swap(g_commandQueue);
         }
+        count = static_cast<int>(batch.size());
+        if (count) phase2_execute_batch(batch);
+    } else {
+        count = advance_input(window);
     }
-    if (batch.empty()) return 0;
-    int count = (int)batch.size();
-    g_executing = true;
-    bool ok = console_execute_batch(batch);
-    g_executing = false;
-    if (!ok) {
-        g_failStreak++;
-        // Exponential backoff: 1s, 2s, 4s, ... capped at 30s.
-        int shift = g_failStreak - 1;
-        if (shift > 5) shift = 5;
-        ULONGLONG delay = 1000ULL << shift;
-        if (delay > 30000ULL) delay = 30000ULL;
-        g_nextRetryTick = GetTickCount64() + delay;
-        ap_log("Console: execution failed (streak %d), re-queuing %d command(s), retry in %llu ms",
-               g_failStreak, count, delay);
-        // Re-queue in original order (queue is FIFO — pushing front-first
-        // preserves order).
-        std::lock_guard<std::mutex> lock(g_queueMutex);
-        for (const auto& cmd : batch)
-            g_commandQueue.push(cmd);
-        return 0;
-    }
-    g_failStreak = 0;
+    executing = false;
     return count;
 }

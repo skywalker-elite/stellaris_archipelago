@@ -26,35 +26,37 @@ static void send_response(HANDLE pipe, const std::string& response) {
 
 static void handle_message(HANDLE pipe, const std::string& message) {
     if (message.empty()) return;
-    if (message.rfind("EFFECT ", 0) == 0) {
-        console_queue_command("effect " + message.substr(7));
-        send_response(pipe, "OK");
-    } else if (message.rfind("EVENT ", 0) == 0) {
-        console_queue_command("event " + message.substr(6));
-        send_response(pipe, "OK");
-    } else if (message.rfind("RAW ", 0) == 0) {
-        console_queue_command(message.substr(4));
-        send_response(pipe, "OK");
-    } else if (message.rfind("BATCH ", 0) == 0) {
-        std::istringstream stream(message.substr(6));
-        std::string cmd; int count = 0;
-        while (std::getline(stream, cmd, '|')) { if (!cmd.empty()) { console_queue_command(cmd); count++; } }
-        send_response(pipe, "OK BATCH " + std::to_string(count));
+    if (message.rfind("EFFECT ", 0) == 0 || message.rfind("EVENT ", 0) == 0 ||
+        message.rfind("RAW ", 0) == 0 || message.rfind("BATCH ", 0) == 0) {
+        std::vector<std::string> commands;
+        const bool batch = message.rfind("BATCH ", 0) == 0;
+        if (batch) {
+            std::istringstream stream(message.substr(6));
+            std::string cmd;
+            while (std::getline(stream, cmd, '|')) {
+                if (!cmd.empty()) commands.push_back(cmd);
+            }
+        } else if (message.rfind("EFFECT ", 0) == 0) {
+            commands.push_back("effect " + message.substr(7));
+        } else if (message.rfind("EVENT ", 0) == 0) {
+            commands.push_back("event " + message.substr(6));
+        } else {
+            commands.push_back(message.substr(4));
+        }
+        if (!console_queue_commands(commands)) {
+            send_response(pipe, "ERROR console not ready");
+        } else {
+            send_response(pipe, batch ? "OK BATCH " + std::to_string(commands.size()) : "OK");
+        }
     } else if (message == "FLUSH") {
-        // CRITICAL: do NOT call console_process_queue() directly here.
-        // We're on the pipe server thread, but Phase 2 console execution
-        // calls Stellaris's internal ExecuteCommand which only works from
-        // the game thread (touches script VM, save state, etc.).
-        // Calling it from this thread reliably crashes the game on the
-        // first effect. dispatch_flush_on_game_thread() uses SendMessage
-        // to marshal the work onto the game thread synchronously.
-        // 5s is well under the client's 10s pipe timeout: a busy game
-        // thread yields "OK FLUSHED -1" (queued) rather than a client-side
-        // timeout that looks like a dead pipe.
+        // Marshal direct engine calls to the game thread. Phase 1 is
+        // asynchronous: only the window timer may advance its input.
         int flushed = dispatch_flush_on_game_thread(FLUSH_DISPATCH_TIMEOUT_MS);
         send_response(pipe, "OK FLUSHED " + std::to_string(flushed));
     } else if (message == "PING") {
         send_response(pipe, console_is_ready() ? "PONG READY" : "PONG NOT_READY");
+    } else if (message == "PROFILE") {
+        send_response(pipe, "PROFILE " + console_user_dir().u8string());
     } else if (message == "STATUS") {
         // e.g. "STATUS mode=phase2 ready=1 queued=0 executed=12 failed=0"
         send_response(pipe, "STATUS " + console_status());
@@ -108,10 +110,8 @@ static void server_loop() {
             }
         }
         DisconnectNamedPipe(g_pipe); CloseHandle(g_pipe); g_pipe = INVALID_HANDLE_VALUE;
-        // Drain any leftover queued commands. Same threading concern as
-        // the FLUSH handler above — must marshal to the game thread.
-        // If the game window is gone (game shutting down), this returns
-        // -1 and we just skip the log.
+        // Same dispatch rules on disconnect. Do not drain during shutdown.
+        if (!g_running) break;
         int flushed = dispatch_flush_on_game_thread(FLUSH_DISPATCH_TIMEOUT_MS);
         if (flushed > 0) ap_log("Bridge: flushed %d command(s) after client session", flushed);
         if (g_running) { ap_log("Bridge: ready for next client"); }
@@ -152,4 +152,3 @@ void bridge_stop() {
     if (g_pipe != INVALID_HANDLE_VALUE) { CloseHandle(g_pipe); g_pipe = INVALID_HANDLE_VALUE; }
     ap_log("Bridge: stopped");
 }
-int bridge_tick() { return console_process_queue(); }

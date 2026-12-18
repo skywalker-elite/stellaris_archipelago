@@ -46,6 +46,16 @@ if(BUILD_TESTING)
     target_compile_definitions(scanner_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
     add_test(NAME scanner_test COMMAND scanner_test)
 
+    add_executable(phase1_test tests/phase1_test.cpp)
+    target_include_directories(phase1_test PRIVATE src)
+    add_test(NAME phase1_test COMMAND phase1_test)
+
+    add_executable(user_dir_test tests/user_dir_test.cpp)
+    target_include_directories(user_dir_test PRIVATE src)
+    target_compile_definitions(user_dir_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(user_dir_test PRIVATE shell32 ole32)
+    add_test(NAME user_dir_test COMMAND user_dir_test)
+
     # Host process for scripts/check_dll_pipe.py (drives the real pipe server).
     add_executable(pipe_host tests/pipe_host.cpp)
     target_compile_definitions(pipe_host PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
