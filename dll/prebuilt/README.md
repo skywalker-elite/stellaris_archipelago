@@ -1,17 +1,14 @@
-# Prebuilt bridge DLL
+# Bridge DLL for player releases
 
-`version.dll` is the compiled Stellaris bridge (statically linked, no
-VC++ redistributable needed) so players can install without CMake or
-Visual Studio. `python setup.py install` / `install-dll` uses it
-automatically when you haven't built the DLL yourself.
-
-To rebuild from source instead:
+The binary checked into this source tree predates the PROFILE command.
+Source installs require a local Release build. With the game and launcher
+closed, back up any existing game-folder `version.dll` before installing.
 
 ```powershell
-python setup.py build-dll     # requires CMake + Visual Studio 2022
-python setup.py install-dll   # a fresh local build takes priority over this file
+python setup.py build-dll
+python setup.py install-dll
 ```
 
-Maintainers: refresh this binary after changing anything under
-`dll/src/` (`python setup.py build-dll`, then copy
-`dll/build/Release/version.dll` here).
+The release workflow packages its own build in this directory inside
+the player zip. Players using that package do not need a compiler.
+Keep binary refreshes separate from source changes.

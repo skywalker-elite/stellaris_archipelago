@@ -30,13 +30,78 @@ When making a change, run the apworld's test suite *and* `python scripts/check_c
 
 ## Testing
 
+Run the client checks from the repository root with Python 3.12. The UI check
+also needs Node.js and access to the dashboard's CDN.
+
 ```sh
-# from your Archipelago checkout, with apworld/stellaris/ symlinked or copied
-# into Archipelago/worlds/
-python -m unittest discover -s worlds/stellaris/test
+python -m compileall -q client dashboard.py setup.py scripts apworld/stellaris tests
+python -m unittest discover -s tests
+python scripts/check_coherence.py
+python scripts/check_dashboard_ui.py
 ```
 
-For end-to-end testing, `client/mock_ap_server.py` runs a fake AP server you can connect the bridge to without setting up a real session. See the README's "Testing Locally" section.
+Copy or symlink `apworld/stellaris` into `worlds/` in a configured Archipelago
+checkout. From that checkout run `python -m unittest discover -s worlds/stellaris/test -t .`.
+
+On Windows, close Stellaris and any bridge before the pipe host test. Run
+the following from the repository root with MSVC, CMake and pywin32 installed.
+
+```powershell
+cmake -S dll -B dll/build-test -A x64 -DBUILD_TESTING=ON
+cmake --build dll/build-test --config Release
+cmake --build dll/build-test --config Debug --target version
+ctest --test-dir dll/build-test -C Release --output-on-failure
+python scripts/check_dll_pipe.py
+```
+
+### Windows game acceptance
+
+Use only a disposable, non-Ironman campaign and local test server. Record
+the game build, SHA-256 of `stellaris.exe` and `version.dll`, source commit,
+launch method and DLL mode. Mark unavailable builds or checks as untested.
+Host tests exercise dispatch with simulated callbacks. Confirm actual effects
+in the game independently of pipe replies and counters.
+
+1. Close the game, launcher and dashboard. Back up any game-folder `version.dll`.
+   Set `STELLARIS_GAME_DIR` and `STELLARIS_USER_DIR` to absolute paths for
+   the game and an empty existing test profile. Run `python setup.py install` and list only
+   `mod/archipelago_multiworld.mod` in `dlc_load.json` under `enabled_mods`,
+   then verify the descriptor and 16 static files with `python setup.py status`.
+2. Install the Release DLL built above and verify its installed hash. The
+   installer does not select `dll/build-test` automatically. Recheck the
+   hash after any reinstall.
+3. Run `python client/mock_ap_server.py --no-energy-link`. In a second
+   terminal with the test profile selected, run
+   `python client/ap_bridge.py --server ws://localhost:38281 --slot Stellaris`.
+   Wait for `DYNAMIC TECHS GENERATED!` and verify six generated technologies.
+4. Launch from the game directory with `"-userdir=<test profile>" -logall`.
+   Verify fresh logs there, accept the popup and look for `AP_CONNECTED` or
+   `AP_HEARTBEAT`. Check the DLL reports the same profile. Test paths with
+   spaces and Unicode. Separately test a disposable default profile via Steam
+   with `STELLARIS_USER_DIR` unset and a dedicated playset. Check
+   `dlc_load.json` again after Play.
+5. In the test campaign, run `effect give_technology = { tech = ap_slot_7472030 message = no }`.
+   Advance to the next monthly tick. Verify the notification and the mock's
+   `Enter a Wormhole (ID=7472030)` check. Run `event ap_slot_check.31` and
+   `event ap_slot_check.9438` and inspect both popups. In a separate test seed
+   including `tech_zro_launcher`, verify `event ap_slot_check.9598` for the
+   highest current ID, 7481597. Check fresh `error.log` for invalid or missing
+   events and descriptor errors.
+6. In Phase 1, keep the console closed. Send `cache` several times from the
+   mock, returning focus to the game after each. Verify each grant adds 500
+   energy and 500 minerals with room below the caps. Check minimized or
+   background delivery waits without stealing focus. Queue a second batch
+   during delivery and check order. With the bridge stopped, submit a unique
+   `log = "AP_PHASE1_PROBE"` effect via the pipe and find that exact marker
+   in the fresh game log. Use a new marker for each run. If input is interrupted mid-sequence,
+   verify delivery stops without automatic replay. Inspect the result before
+   restarting.
+7. On a build where Phase 2 passes the signature and layout checks, repeat
+   the grants and verify direct execution without keyboard input. Never
+   force a pattern match.
+8. Close all processes. In a copy of the test profile, verify a missing
+   static `common/` file fails verification and repair preserves generated
+   files. Restore the original DLL setup.
 
 ## Pull Request Checklist
 
@@ -67,9 +132,10 @@ git push origin v0.2.0
 GitHub release. You can dry-run the packaging locally with
 `python scripts/make_release.py --version vX.Y.Z`.
 
-The committed `dll/prebuilt/version.dll` is for people installing from
-a git clone; refresh it manually after changing `dll/src/`. Release
-zips always contain a freshly CI-built DLL regardless.
+The checked-in `dll/prebuilt/version.dll` can lag behind source changes.
+Keep binary refreshes separate from source fixes. Release zips use a
+fresh CI build. The release workflow includes the source commit and
+checksums of the DLL and both packages in `SHA256SUMS.txt`.
 
 ## Reporting Issues
 

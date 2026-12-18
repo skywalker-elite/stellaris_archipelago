@@ -60,7 +60,12 @@ The apworld exposes the following player options (all configurable per-slot in y
 - `dlc_federations`, `dlc_nemesis`, `dlc_leviathans`
 - `dlc_apocalypse`, `dlc_megacorp`, `dlc_overlord`
 
-## Quick Start (no terminal needed)
+## Quick Start for the Windows player release
+
+These instructions target Steam Stellaris 4.6 with Ironman off. Both
+descriptors declare `v4.6.*`. The version label does not guarantee
+compatibility with every game executable. For a source checkout, build
+the DLL first as described below.
 
 1. Install [Python 3](https://www.python.org/downloads/windows/) if you don't have it — tick **"Add python.exe to PATH"** in the installer.
 2. Unzip the player package and double-click **`Stellaris Archipelago.bat`**. A dashboard opens in your browser.
@@ -80,9 +85,76 @@ python setup.py status        # what's installed
 python setup.py play --server archipelago.gg:12345 --slot YourName
 ```
 
-To rebuild the DLL from source instead of using the prebuilt one (requires CMake +
-Visual Studio 2022): `python setup.py build-dll && python setup.py install-dll`
-— a fresh local build always takes priority over the prebuilt binary.
+### Updating an existing seed or building from source
+
+1. Close Stellaris, the launcher and the bridge. Back up your save,
+   `ap_bridge_state_*.json` in the same profile, and any existing
+   `version.dll` next to `stellaris.exe`. Keep that profile, seed and slot.
+2. Use a matching player release or build from source with CMake and
+   Visual Studio C++ Build Tools. The checked-in prebuilt DLL predates
+   profile verification. For a checkout, run `python setup.py build-dll`.
+   With Visual Studio 2022 you can also select the generator explicitly.
+
+   ```powershell
+   cmake -S dll -B dll/build -G "Visual Studio 17 2022" -A x64
+   cmake --build dll/build --config Release
+   ```
+
+3. Run `python setup.py install`. Automatic setup keeps a different
+   installed DLL. To replace it after backup, use **Install DLL** or
+   `python setup.py install-dll`. A source install looks in
+   `dll/build/Release`. Run `python setup.py status` to check the mod,
+   launcher settings and DLL.
+4. Reconnect to the **same** multiworld. Wait for **DYNAMIC TECHS
+   GENERATED!** before restarting Stellaris and loading your save. This
+   refreshes the local event scripts. No new YAML, world generation or
+   save migration is required. Zero randomized vanilla techs is valid.
+   Only the numeric notification event suffix changed. For example,
+   `ap_slot_check.31` still reports location `7472030` and uses tech
+   `ap_slot_7472030` and its original save flag.
+
+### Choosing a profile
+
+By default, the tools use Windows' Documents known folder, including
+redirection, under `Paradox Interactive/Stellaris`. Steam launches the
+Paradox launcher. Enable Archipelago in the playset you actually use,
+keep `-logall` in Steam and press Play. Remove conflicting `-userdir`
+options or use a dedicated profile.
+
+To use a specific profile, set these in PowerShell **before** starting
+the dashboard or CLI. Select absolute, existing directories. The user
+directory contains `mod` and `logs`. The game directory contains
+`stellaris.exe`. Spaces and Unicode are supported by the tools.
+
+```powershell
+$env:STELLARIS_USER_DIR = Read-Host "Full Stellaris user directory"
+$env:STELLARIS_GAME_DIR = Read-Host "Full game installation directory"
+python dashboard.py
+```
+
+An explicit user directory selects direct launch. Setup leaves Steam,
+launcher playsets and `dlc_load.json` alone. Include
+`mod/archipelago_multiworld.mod` in `enabled_mods` in that profile's
+`dlc_load.json`. Preserve the other entries. For a **new empty** test
+profile, use this minimal file.
+
+```json
+{"disabled_dlcs": [], "enabled_mods": ["mod/archipelago_multiworld.mod"]}
+```
+
+After generation, **Launch Stellaris** passes `-userdir` and `-logall`
+directly. The equivalent manual launch from the same PowerShell is
+
+```powershell
+Push-Location $env:STELLARIS_GAME_DIR
+try { & .\stellaris.exe "-userdir=$env:STELLARIS_USER_DIR" -logall }
+finally { Pop-Location }
+```
+
+Run only one bridge and one game. **Test Pipe** compares the running
+DLL's profile with the bridge directory without granting anything.
+A mismatch or an old DLL without `PROFILE` blocks delivery. To return
+to Steam, start the dashboard in a shell without `STELLARIS_USER_DIR`.
 
 ## Dashboard
 
@@ -121,7 +193,20 @@ The bridge auto-generates AP techs from the multiworld seed, then tells you to (
 
 **When do items arrive?** Console effects only work inside a loaded save, so the bridge waits until the mod *reports in* for the current game process — that happens when you accept the connection popup in a new game, and at every monthly tick after that. Once it does, the bridge first syncs the save's flags (goal, tech blocking, EnergyLink) and then delivers every queued item. If you see `waiting for Stellaris to report in` in the bridge log, load your save and unpause for a moment.
 
-**What if the bridge wasn't running when I completed something?** Nothing is lost: every month the mod re-logs all checks the save has already sent, and the bridge picks up anything it hasn't forwarded yet.
+**What if the bridge was down?** The mod re-logs outgoing checks monthly.
+Incoming items have a separate limitation. The client records processed
+indices after pipe writes, even if FLUSH returns zero or is deferred.
+A crash or interrupted delivery can lose items. A partial write or
+replay can duplicate grants. Keep the state files and check actual
+in-game effects before attempting recovery. Loading older saves does
+not roll back the bridge state.
+
+**Phase 1 delivery** uses the game console. Keep Stellaris in the
+foreground, the console closed and modifier keys released. Avoid typing
+during delivery. Background or minimized games wait. If input is
+interrupted mid-command, check `archipelago_dll.log` and the in-game
+result before restarting. `submitted` counts simulated keyboard input.
+Even a successful pipe response cannot confirm a grant.
 
 ## Project Structure
 
@@ -187,8 +272,13 @@ Stellaris Game <-> DLL (version.dll proxy) <-> Named Pipe <-> ap_bridge.py <-> A
 
 **Inbound (server → game):** AP server sends items via WebSocket. The bridge forwards each item as a console command over a named pipe to the DLL. The DLL has two delivery modes:
 
-- **Phase 2 (primary) — direct engine call.** At injection time, the DLL AOB-scans `stellaris.exe` to locate three internal engine functions: `StringConstruct` (builds the engine's internal string object), `ExecuteCommand` (parses and runs a console command), and `StringDestruct`. It then invokes them in sequence — the same path the game's own TweakerGUI debug panel uses. No console window flicker, no input contention with the player, no file I/O on the hot path.
-- **Phase 1 (fallback) — SendInput.** If pattern scanning fails (e.g. after a Stellaris update shifts the byte signatures), the DLL automatically falls back to writing commands into `ap_bridge_commands.txt` and triggering Stellaris's built-in `run` console command via `SendInput`. Slower and more visible, but resilient to engine updates.
+- **Phase 2** calls the engine on the game window thread only after all
+  three function patterns match uniquely and both string tests pass.
+  A tested 4.6.2 executable had missing and ambiguous matches. Expect
+  Phase 1 on that build.
+- **Phase 1** writes `ap_bridge_commands.txt` in the active profile.
+  A window timer sends `run ap_bridge_commands.txt` in steps so the
+  game can process input between them. See [DLL architecture](https://github.com/TheLightmare/stellaris_archipelago/blob/master/dll/ARCHITECTURE.md).
 
 **Outbound (game → server):** Mod writes `AP_CHECK|id|name` lines to game.log via Paradox-script `log` effects. The bridge tails the log and forwards each as a `LocationChecks` packet to the AP server. Goal completion fires an `AP_GOAL_COMPLETE` line that becomes a `StatusUpdate(30)` packet. The monthly `AP_HEARTBEAT` line is also how the bridge knows a save is loaded (and therefore that effects can be delivered); when game.log is recreated by a game restart the bridge waits for the next heartbeat and re-syncs the save's flags before delivering anything.
 
@@ -224,7 +314,7 @@ The apworld ships with a unit test suite that runs under Archipelago's standard 
 
 ```sh
 # from your Archipelago repo root
-python -m unittest discover -s worlds/stellaris/test
+python -m unittest discover -s worlds/stellaris/test -t .
 ```
 
 The suite checks ID stability, item/location counts, region connectivity, fill solvability across all goal types (including every catalog tech randomized at once), tech prerequisite logic, and option interactions.
@@ -233,6 +323,7 @@ The layers outside the apworld (client, mod) are cross-checked by a standalone s
 
 ```sh
 python setup.py check          # or: python scripts/check_coherence.py
+python -m unittest discover -s tests
 ```
 
 ## Requirements
@@ -241,20 +332,25 @@ python setup.py check          # or: python scripts/check_coherence.py
 - Python 3.10+ (`setup.py install` fetches the pip dependencies automatically)
 - Windows (for DLL + named pipe)
 - Archipelago server (for real multiworld sessions)
-- *Optional:* Visual Studio 2022 / MSVC Build Tools — only needed to
-  rebuild the DLL from source; a prebuilt binary is included
+- For source builds only, CMake and Visual Studio C++ Build Tools
 
 ## Troubleshooting
 
-**Wrong Stellaris folder detected?** All tools share one detector
-(`client/ap_paths.py`) that prefers the user directory with the most
-recent `game.log`. If your setup is unusual (OneDrive redirection, a
-custom Steam library), override it explicitly:
+**No popup or missing events?** Check these stages in order.
 
-```powershell
-$env:STELLARIS_USER_DIR = "C:\path\to\Documents\Paradox Interactive\Stellaris"
-$env:STELLARIS_GAME_DIR = "D:\SteamLibrary\steamapps\common\Stellaris"
-```
+1. Run `python setup.py status`. Repair missing or changed static files
+   with `python setup.py install` while the game and launcher are closed.
+   A file count alone can hide a missing `common/` tree. Repair checks
+   16 static paths and the outer descriptor, preserving generated content.
+2. Check the active playset, then inspect `dlc_load.json` after Play.
+   Confirm the descriptor points to the same profile's mod folder.
+   The launcher can rewrite both files.
+3. Look for fresh `logs/game.log` output there and check `logs/error.log`
+   for registration errors. Only a fresh `AP_CONNECTED` or `AP_HEARTBEAT`
+   tells the bridge the mod has initialized in a save. See
+   [Choosing a profile](#choosing-a-profile) to isolate a configuration
+   problem. An ASCII-only profile is an optional diagnostic. A successful
+   clean profile does not identify which setting caused the failure.
 
 **Enabled the mod on an existing campaign?** That works — the
 connection-setup popup appears at the next monthly tick instead of
