@@ -2,7 +2,8 @@
 
 One script to install, build, test, and play.
 
-Quick start (no compiler needed — uses the prebuilt DLL):
+Quick start (release package includes the matching DLL, source checkouts
+need python setup.py build-dll first):
     python setup.py install         Install everything: deps, mod, DLL
     python setup.py play --server HOST:PORT --slot YourName
 
@@ -33,20 +34,28 @@ DLL_DIR = PROJECT_DIR / "dll"
 sys.path.insert(0, str(CLIENT_DIR))
 from ap_paths import find_stellaris_game_dir as _find_game_dir  # noqa: E402
 from ap_paths import find_stellaris_user_dir as _find_user_dir  # noqa: E402
-from mod_installer import install_mod  # noqa: E402
+from ap_paths import use_direct_launch  # noqa: E402
+from mod_installer import install_mod, verify_mod  # noqa: E402
+import game_setup  # noqa: E402
 
 
 def find_stellaris_user_dir() -> Path:
     p = _find_user_dir()
     if p:
         return p
-    home = Path.home()
-    print("ERROR: Stellaris user directory not found.")
-    print("Looked in:")
-    print(f"  {home / 'Documents' / 'Paradox Interactive' / 'Stellaris'}")
-    print(f"  {home / 'OneDrive' / 'Documents' / 'Paradox Interactive' / 'Stellaris'}")
-    print("Set the STELLARIS_USER_DIR environment variable to override.")
-    sys.exit(1)
+    raise ValueError("Stellaris user directory not found. Start Stellaris once or set "
+                     "STELLARIS_USER_DIR to an existing absolute profile path.")
+
+
+def _require_closed():
+    if game_setup.launcher_running():
+        raise ValueError("Close Stellaris and the Paradox launcher before changing files.")
+
+
+def _require_mod(stellaris: Path):
+    problems = verify_mod(stellaris)
+    if problems:
+        raise ValueError("Run python setup.py install to repair the mod. " + "; ".join(problems))
 
 
 def find_stellaris_game_dir() -> Path:
@@ -90,7 +99,7 @@ def _ensure_python_deps() -> bool:
     return True
 
 
-def _install_dll_step() -> bool:
+def _install_dll_step(*, explicit: bool = False) -> bool:
     """Copy the bridge DLL next to stellaris.exe. Prefers a fresh local
     build, falls back to the prebuilt binary shipped in dll/prebuilt/.
     Returns True if the DLL is in place."""
@@ -98,8 +107,7 @@ def _install_dll_step() -> bool:
     game_dir = find_stellaris_game_dir()
     if not game_dir:
         print("  DLL: Stellaris game directory (with stellaris.exe) not found.")
-        print("       Set STELLARIS_GAME_DIR, or copy dll/prebuilt/version.dll")
-        print("       into the game folder manually.")
+        print("       Set STELLARIS_GAME_DIR to the folder containing stellaris.exe.")
         return False
 
     dll, source = find_bridge_dll(PROJECT_DIR)
@@ -110,9 +118,20 @@ def _install_dll_step() -> bool:
 
     dest = game_dir / "version.dll"
     try:
-        if dest.exists() and dest.read_bytes() == dll.read_bytes():
-            print(f"  DLL: already up to date at {dest}")
-            return True
+        if source == "prebuilt" and (DLL_DIR / "src").is_dir():
+            print("  Source checkout: run python setup.py build-dll for the matching "
+                  "profile protocol. The checked-in prebuilt DLL predates it.")
+            if not explicit:
+                print("  DLL: leaving the game directory unchanged.")
+                return False
+        if dest.exists():
+            if dest.read_bytes() == dll.read_bytes():
+                print(f"  DLL: already up to date at {dest}")
+                return True
+            if source == "prebuilt" and not explicit:
+                print(f"  DLL: keeping the different version.dll at {dest}. Back it up and run "
+                      "python setup.py install-dll only if you intend to replace it.")
+                return False
         shutil.copy2(dll, dest)
         print(f"  DLL: installed ({source}) -> {dest}")
         return True
@@ -124,6 +143,9 @@ def _install_dll_step() -> bool:
 def cmd_install():
     """One-shot install: Python deps, mod files, and the bridge DLL."""
     stellaris = find_stellaris_user_dir()
+    _require_closed()
+    if "STELLARIS_GAME_DIR" in os.environ:
+        find_stellaris_game_dir()  # Fail on an invalid override before writing anything.
     mod_dir = stellaris / "mod" / "archipelago_multiworld"
 
     print("=== Stellaris x Archipelago install ===\n")
@@ -138,38 +160,46 @@ def cmd_install():
 
     dll_ok = _install_dll_step()
 
-    # Steam launch option and launcher playset: automatic when the
-    # owning program is closed, otherwise print the manual steps.
-    import game_setup
-    lo = game_setup.launch_options_status()
-    if lo.get("configured"):
-        print(f"  Steam:     -logall launch option already set")
-        logall_ok = True
+    steps = []
+    if not deps_ok:
+        steps.append("Install Python deps: pip install -r requirements.txt")
+    if not dll_ok:
+        steps.append("Verify the DLL before playing (see above)")
+
+    if use_direct_launch(stellaris):
+        print("  Direct launch: leaving Steam and launcher playsets unchanged.")
+        load = game_setup.load_status(stellaris)
+        if not load["enabled"]:
+            steps.append(f"{load['error']} The enabled_mods list must include {game_setup.MOD_REGISTRY_ID}.")
+        print(f'  Launch arguments after generation: "-userdir={stellaris.as_posix()}" -logall')
     else:
-        r = game_setup.set_launch_option()
-        logall_ok = bool(r.get("success"))
-        print(f"  Steam:     {'-logall launch option set' if logall_ok else r.get('error')}")
-    ls = game_setup.launcher_status(stellaris)
-    if ls.get("enabled"):
-        print(f"  Launcher:  mod enabled in playset '{ls.get('playset')}'")
-        launcher_ok = True
-    else:
-        r = game_setup.enable_mod_in_launcher(stellaris)
-        launcher_ok = bool(r.get("success"))
-        print(f"  Launcher:  {'mod enabled in playset ' + repr(r.get('playset')) if launcher_ok else r.get('error')}")
+        lo = game_setup.launch_options_status()
+        if lo.get("configured"):
+            print("  Steam:     -logall launch option already set")
+        elif lo.get("error"):
+            steps.append(lo["error"])
+        else:
+            r = game_setup.set_launch_option()
+            if r["success"]:
+                print("  Steam:     -logall launch option set")
+            else:
+                steps.append(f"{r['error']} {game_setup.MANUAL_LAUNCH_OPTION_STEPS}")
+        ls = game_setup.launcher_status(stellaris)
+        if ls.get("enabled"):
+            print(f"  Launcher:  mod enabled in playset '{ls.get('playset')}'")
+        else:
+            r = game_setup.enable_mod_in_launcher(stellaris)
+            if r["success"]:
+                print(f"  Launcher:  mod enabled in playset '{r['playset']}'")
+            else:
+                steps.append(f"{r['error']} {game_setup.MANUAL_ENABLE_MOD_STEPS}")
 
     print("\n=== Next steps ===")
-    step = 1
-    if not deps_ok:
-        print(f"  {step}. Install Python deps: pip install -r requirements.txt"); step += 1
-    if not dll_ok:
-        print(f"  {step}. Get version.dll into the Stellaris game folder (see above)"); step += 1
-    if not logall_ok:
-        print(f"  {step}. {game_setup.MANUAL_LAUNCH_OPTION_STEPS}"); step += 1
-    if not launcher_ok:
-        print(f"  {step}. {game_setup.MANUAL_ENABLE_MOD_STEPS}"); step += 1
-    print(f"  {step}. Play: python setup.py play --server HOST:PORT --slot YourName")
+    steps.append("Play: python setup.py play --server HOST:PORT --slot YourName")
+    for i, step in enumerate(steps, 1):
+        print(f"  {i}. {step}")
     print("\n(Or double-click 'Stellaris Archipelago.bat' for a point-and-click UI.)")
+    return stellaris
 
 
 def cmd_build_dll():
@@ -182,12 +212,11 @@ def cmd_build_dll():
 
     print("Configuring with CMake...")
     r = subprocess.run(
-        ["cmake", "..", "-G", "Visual Studio 17 2022", "-A", "x64"],
+        ["cmake", "..", "-A", "x64"],
         cwd=build_dir, capture_output=True, text=True
     )
     if r.returncode != 0:
-        print(f"CMake configure failed:\n{r.stderr}")
-        return
+        raise SystemExit(f"CMake configure failed:\n{r.stdout}\n{r.stderr}")
 
     print("Building...")
     r = subprocess.run(
@@ -195,15 +224,14 @@ def cmd_build_dll():
         cwd=build_dir, capture_output=True, text=True
     )
     if r.returncode != 0:
-        print(f"Build failed:\n{r.stderr}")
-        return
+        raise SystemExit(f"Build failed:\n{r.stdout}\n{r.stderr}")
 
     dll_path = build_dir / "Release" / "version.dll"
     if dll_path.exists():
         print(f"  Built: {dll_path} ({dll_path.stat().st_size} bytes)")
         print(f"  Run: python setup.py install-dll")
     else:
-        print(f"  Build output not found at {dll_path}")
+        raise SystemExit(f"Build output not found at {dll_path}")
 
 
 def cmd_install_dll():
@@ -212,7 +240,9 @@ def cmd_install_dll():
     Prefers a fresh local build (dll/build/Release), falls back to the
     prebuilt binary in dll/prebuilt/ so no compiler is required.
     """
-    _install_dll_step()
+    _require_closed()
+    if not _install_dll_step(explicit=True):
+        raise SystemExit(1)
 
 
 def cmd_configure(game_dir=None):
@@ -243,6 +273,8 @@ def cmd_configure(game_dir=None):
 
 def cmd_apply_config(game_dir=None):
     """Apply tech config to regenerate mod overrides."""
+    _require_closed()
+    _require_mod(find_stellaris_user_dir())
     sys.path.insert(0, str(CLIENT_DIR))
     from tech_scanner import cmd_apply
     cmd_apply(game_dir)
@@ -272,29 +304,34 @@ def cmd_test():
         print("Pipe test requires Windows"); return
 
     sys.path.insert(0, str(CLIENT_DIR))
-    from pipe_client import create_pipe_client
+    from pipe_client import create_pipe_client, delivery_error
 
+    stellaris = find_stellaris_user_dir()
     p = create_pipe_client()
     if not p.connect():
-        print("Could not connect to DLL pipe. Is Stellaris running with the DLL?"); return
+        raise ValueError(p.last_error or "Could not connect to DLL pipe. Is Stellaris running with the DLL?")
 
-    print(f"Connected: {p.ping()}")
-    status = p.status() or {}
-    print(f"DLL status: {' '.join(f'{k}={v}' for k, v in status.items()) or 'unknown'}")
-    if status.get("mode") == "phase1":
-        print("  (SendInput fallback: engine signatures don't match this game build)")
-    print()
-    tests = [
-        ("Energy +1000", "add_resource = { energy = 1000 }"),
-        ("Minerals +500", "add_resource = { minerals = 500 }"),
-        ("Progressive Ship Class", "ap_grant_progressive_ship_class = yes"),
-    ]
-    for name, effect in tests:
-        p.send_effect(effect)
-        print(f"  {name}")
-    flushed = p.flush_commands()
-    print(f"\nFlushed {flushed} command(s). Check in-game!")
-    p.disconnect()
+    try:
+        status = p.status() or {}
+        print(f"DLL status: {' '.join(f'{k}={v}' for k, v in status.items()) or 'unknown'}")
+        error = delivery_error(p, status, stellaris)
+        if error:
+            raise ValueError(error)
+        if status.get("mode") == "phase1":
+            print("  SendInput fallback. Keep Stellaris focused with the console closed.")
+        tests = [
+            ("Energy +1000", "add_resource = { energy = 1000 }"),
+            ("Minerals +500", "add_resource = { minerals = 500 }"),
+            ("Progressive Ship Class", "ap_grant_progressive_ship_class = yes"),
+        ]
+        for name, effect in tests:
+            if not p.send_effect(effect):
+                raise ValueError(f"Pipe failed during {name}. Check in-game before retrying.")
+            print(f"  Queued {name}")
+        flushed = p.flush_commands()
+        print(f"\nFLUSH returned {flushed}. Check the effects in-game before retrying.")
+    finally:
+        p.disconnect()
 
 
 def cmd_mock():
@@ -302,12 +339,12 @@ def cmd_mock():
     sys.path.insert(0, str(CLIENT_DIR))
 
     # Install mod first
-    cmd_install()
+    stellaris = cmd_install()
+    _require_mod(stellaris)
 
     # Generate test AP techs
     print("\nGenerating test AP techs for mock session...")
     from slot_generator import generate_mod_files
-    stellaris = find_stellaris_user_dir()
     mod_dir = stellaris / "mod" / "archipelago_multiworld"
 
     # Catalog Research-X IDs: 7_481_000 + offset (see tech_catalog.py)
@@ -333,16 +370,15 @@ def cmd_mock():
          "game": "Stellaris", "classification": "progression",
          "is_own_item": True, "location_type": "milestone"},
     ]
-    generate_mod_files(test_slots, mod_dir)
+    if generate_mod_files(test_slots, mod_dir) is None:
+        raise ValueError("Mock tech generation failed. Check the errors above before launching.")
 
-    print(f"\n{'='*60}")
-    print("READY TO TEST")
-    print(f"{'='*60}")
-    print(f"\n1. Start Stellaris with -logall, enable the mod, start a game")
-    print(f"2. In another terminal, run:")
-    print(f"   cd client && python mock_ap_server.py")
-    print(f"3. In another terminal, run:")
-    print(f"   cd client && python ap_bridge.py --server localhost:38281 --slot Stellaris")
+    print("\n1. Start the mock server:")
+    print("   python client/mock_ap_server.py")
+    print("2. In another terminal with the same profile settings, run:")
+    print("   python client/ap_bridge.py --server localhost:38281 --slot Stellaris")
+    print("3. Wait for DYNAMIC TECHS GENERATED, then launch Stellaris using the settings above.")
+    print("   Start a disposable game and accept the connection popup.")
     print(f"4. In the mock server, type: ship / cache / trap")
 
 
@@ -351,25 +387,28 @@ def cmd_play(server: str, slot: str, password: str = ""):
     sys.path.insert(0, str(CLIENT_DIR))
 
     # Install mod
-    cmd_install()
+    stellaris = cmd_install()
+    _require_mod(stellaris)
 
     print(f"\nConnecting to {server} as '{slot}'...")
     print(f"The bridge will auto-generate AP techs on connect.")
-    print(f"After it says 'DYNAMIC TECHS GENERATED', (re)start Stellaris and load")
+    print(f"After it says 'DYNAMIC TECHS GENERATED', launch Stellaris as above and load")
     print(f"your save. Items are delivered once the mod reports in (next monthly tick).\n")
 
-    # Run the bridge
-    os.chdir(CLIENT_DIR)
-    subprocess.run([
+    # Pin the selected profile even if activity-based discovery changes.
+    result = subprocess.run([
         sys.executable, "ap_bridge.py",
         "--server", server,
         "--slot", slot,
         "--password", password,
-    ])
+    ], cwd=CLIENT_DIR, env={**os.environ, "STELLARIS_USER_DIR": str(stellaris)})
+    if result.returncode:
+        raise SystemExit(result.returncode)
 
 
 def cmd_uninstall():
     """Remove all installed files."""
+    _require_closed()
     stellaris = find_stellaris_user_dir()
     game_dir = find_stellaris_game_dir()
 
@@ -413,26 +452,39 @@ def cmd_status():
     print("=== Stellaris AP Status ===\n")
 
     # User dir
-    try:
-        stellaris = find_stellaris_user_dir()
-        print(f"  User dir:  {stellaris}")
-    except SystemExit:
-        print(f"  User dir:  NOT FOUND"); return
+    stellaris = find_stellaris_user_dir()
+    print(f"  User dir:  {stellaris}")
 
     # Mod installed?
     mod_dir = stellaris / "mod" / "archipelago_multiworld"
-    mod_file = stellaris / "mod" / "archipelago_multiworld.mod"
-    if mod_dir.exists() and mod_file.exists():
-        file_count = sum(1 for _ in mod_dir.rglob("*") if _.is_file())
-        print(f"  Mod:       installed ({file_count} files)")
+    problems = verify_mod(stellaris)
+    if problems:
+        print("  Mod:       incomplete or invalid" if mod_dir.exists() else "  Mod:       NOT installed")
+        if mod_dir.exists():
+            for problem in problems:
+                print(f"    {problem}")
+        print("  Repair:    close Stellaris and the launcher, then run python setup.py install")
     else:
-        print(f"  Mod:       NOT installed")
+        print("  Mod:       static files and descriptor verified")
+
+    if use_direct_launch(stellaris):
+        print(f'  Launch:    direct with "-userdir={stellaris.as_posix()}" -logall')
+    else:
+        options = game_setup.launch_options_status()
+        steam = "-logall configured" if options["configured"] else "check -logall launch option"
+        print(f"  Steam:     {options.get('error', steam)}")
+        launcher = game_setup.launcher_status(stellaris)
+        playset = f"{launcher['playset']!r}, mod {'enabled' if launcher['enabled'] else 'disabled'}"
+        print(f"  Playset:   {launcher.get('error') or launcher.get('note') or playset}")
+    load = game_setup.load_status(stellaris)
+    print(f"  dlc_load:  {'mod listed' if load['enabled'] else load['error']}")
+    print("  In-game:   confirm a fresh AP_CONNECTED or AP_HEARTBEAT in game.log.")
 
     # Dynamic techs?
     dyn = mod_dir / "common" / "technology" / "ap_dynamic_techs.txt"
     if dyn.exists():
         import re
-        with open(dyn) as f:
+        with open(dyn, encoding="utf-8-sig", errors="replace") as f:
             count = len(re.findall(r'^ap_slot_\d+', f.read(), re.MULTILINE))
         print(f"  AP techs:  {count} generated")
     else:
@@ -455,6 +507,10 @@ def cmd_status():
     dll_src, source = find_bridge_dll(PROJECT_DIR)
     if dll_src:
         print(f"  DLL source: {dll_src} ({source})")
+        if source == "prebuilt" and (DLL_DIR / "src").is_dir():
+            print("  Source checkout: run python setup.py build-dll for the matching profile protocol.")
+        if game_dir and dll.is_file() and dll.read_bytes() != dll_src.read_bytes():
+            print("  Note: installed DLL differs from this build. Check the running DLL before playing.")
     else:
         print(f"  DLL source: none (dll/prebuilt/version.dll missing and none built)")
 
@@ -560,4 +616,7 @@ Commands:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"Setup failed: {exc}")
