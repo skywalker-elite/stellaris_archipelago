@@ -23,8 +23,8 @@ jobs:
       - name: Build (Debug, catches SEH/C++ mixing errors)
         run: cmake --build dll/build --config Debug --target version
 
-      - name: Scanner unit test
-        run: dll\build\Release\scanner_test.exe
+      - name: Native regression tests
+        run: ctest --test-dir dll/build -C Release --output-on-failure
 
       - uses: actions/setup-python@v5
         with:
@@ -35,6 +35,9 @@ jobs:
           New-Item -ItemType Directory -Force dll/build-test | Out-Null
           Copy-Item -Recurse -Force dll/build/Release dll/build-test/Release
           python scripts/check_dll_pipe.py
+
+      - name: Client and setup tests
+        run: python -m unittest discover -s tests
 
       - name: Verify static CRT (no VC++ redistributable dependency)
         shell: python
@@ -61,7 +64,10 @@ jobs:
           python-version: "3.12"
       - name: Compile all Python sources
         run: |
-          python -m compileall -q client dashboard.py setup.py scripts apworld/stellaris
+          python -m compileall -q client dashboard.py setup.py scripts apworld/stellaris tests
+
+      - name: Client and setup tests
+        run: python -m unittest discover -s tests
 
       - name: Cross-layer coherence (apworld <-> client <-> mod)
         run: python scripts/check_coherence.py
