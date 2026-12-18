@@ -70,7 +70,10 @@ def main() -> int:
             return 1
 
         pong = client.ping()
-        check(pong in ("PONG READY", "PONG NOT_READY"), f"PING -> {pong!r}")
+        while pong == "PONG NOT_READY" and time.time() < deadline:
+            time.sleep(0.1)
+            pong = client.ping()
+        check(pong == "PONG READY", f"PING after window setup -> {pong!r}")
 
         status = client.status()
         check(isinstance(status, dict) and "mode" in status and "queued" in status,
@@ -89,9 +92,14 @@ def main() -> int:
         check(status2.get("queued") == "2", f"two commands queued (STATUS -> {status2!r})")
 
         flushed = client.flush_commands()
-        # No game window in the host: dispatch returns -1 and the
-        # commands stay queued. That is the documented behaviour.
-        check(flushed == -1, f"FLUSH without a game window reports queued (-1), got {flushed}")
+        # The minimized host never accepts keyboard input.
+        check(flushed == -1, f"Phase 1 FLUSH deferred (-1), got {flushed}")
+        time.sleep(0.3)
+        pending = client.status()
+        check(pending.get("queued") == "2" and pending.get("submitted") == "0",
+              "background commands remain pending")
+        check(not (Path(profile.name) / "ap_bridge_commands.txt").exists(),
+              "no command file while minimized")
 
         raw = client.send_command("BOGUS")
         check(raw is not None and raw.startswith("ERROR"), f"unknown command -> {raw!r}")

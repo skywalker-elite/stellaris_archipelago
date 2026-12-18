@@ -10,6 +10,10 @@ static const char* BRIDGE_VERSION = "0.5";
 static volatile LONG g_init_started = 0;
 static std::atomic<HWND> g_gameWindow{nullptr};
 static WNDPROC g_originalWndProc = nullptr;
+// The window can receive messages as soon as SetWindowLongPtr succeeds,
+// before the installing thread has published the original procedure.
+static SRWLOCK g_installLock = SRWLOCK_INIT;
+static const UINT WM_AP_ARM = WM_APP + 0x341;
 static const UINT_PTR AP_TIMER_ID = 0xAB01;
 static const UINT ENGINE_TICK_MS = 200, INPUT_TICK_MS = 30;
 
@@ -29,14 +33,25 @@ static const UINT WM_AP_FLUSH = WM_USER + 0x100;
 static bool g_windowIsUnicode = false;
 
 static LRESULT CALLBACK AP_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_TIMER && wp == AP_TIMER_ID) {
-        // One-shot diagnostic: prove the WM_TIMER hook is actually firing.
-        // If you never see this line, the WndProc subclass didn't take.
-        static bool s_firstTick = true;
-        if (s_firstTick) {
-            s_firstTick = false;
-            ap_log("Bridge: first WM_TIMER tick received — subclass is live");
+    AcquireSRWLockShared(&g_installLock);
+    WNDPROC original = g_originalWndProc;
+    ReleaseSRWLockShared(&g_installLock);
+    if (msg == WM_AP_ARM && hwnd == g_gameWindow && wp == AP_TIMER_ID) {
+        // SetTimer must run on the window owner. Do not accept pipe writes
+        // until the timer exists and any engine self-test has finished.
+        static bool armed = false;
+        if (armed) return 0;
+        armed = true;
+        if (!SetTimer(hwnd, AP_TIMER_ID, INPUT_TICK_MS, nullptr)) {
+            console_stop();
+            ap_log("Bridge: cannot arm window timer (%lu). Queue disabled.", GetLastError());
+        } else if (console_activate(hwnd)) {
+            if (!SetTimer(hwnd, AP_TIMER_ID, ENGINE_TICK_MS, nullptr))
+                ap_log("Bridge: failed to switch to engine timer (%lu)", GetLastError());
         }
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == AP_TIMER_ID) {
         console_process_queue(hwnd, true);
         return 0;
     }
@@ -50,8 +65,12 @@ static LRESULT CALLBACK AP_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     console_observe_input(msg, wp, lp);
     return g_windowIsUnicode
-        ? CallWindowProcW(g_originalWndProc, hwnd, msg, wp, lp)
-        : CallWindowProcA(g_originalWndProc, hwnd, msg, wp, lp);
+        ? CallWindowProcW(original, hwnd, msg, wp, lp)
+        : CallWindowProcA(original, hwnd, msg, wp, lp);
+}
+
+bool is_game_window(HWND window) {
+    return window && window == g_gameWindow;
 }
 
 int dispatch_flush_on_game_thread(DWORD timeout_ms) {
@@ -65,17 +84,14 @@ int dispatch_flush_on_game_thread(DWORD timeout_ms) {
     }
     // Bounded dispatch: a plain SendMessage blocks this (pipe) thread
     // forever if the game thread isn't pumping messages (loading screen,
-    // autosave stall, shutdown). On timeout the commands stay queued and
-    // the WM_TIMER tick drains them later. The timeout is deliberately
-    // shorter than the Python client's pipe I/O timeout so the client
-    // gets a definite "queued" answer instead of giving up on the pipe.
+    // autosave stall, shutdown). Timing out cannot cancel an engine call
+    // already in progress. Only work still in the queue is drained later.
     DWORD_PTR result = 0;
     LRESULT ok = g_windowIsUnicode
         ? SendMessageTimeoutW(hwnd, WM_AP_FLUSH, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, timeout_ms, &result)
         : SendMessageTimeoutA(hwnd, WM_AP_FLUSH, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, timeout_ms, &result);
     if (!ok) {
-        ap_log("Bridge: flush dispatch timed out after %lu ms — game thread busy; "
-               "commands stay queued for the timer tick", timeout_ms);
+        ap_log("Bridge: no FLUSH result within %lu ms. Execution unknown, do not replay.", timeout_ms);
         return -1;
     }
     return (int)result;
@@ -85,38 +101,26 @@ int dispatch_flush_on_game_thread(DWORD timeout_ms) {
 // Game window discovery
 // ---------------------------------------------------------------------
 
-struct WindowSearch {
-    HWND titled = nullptr;   // visible window of this process with "Stellaris" in the title
-    HWND fallback = nullptr; // any visible, non-console top-level window of this process
-};
-
 static BOOL CALLBACK find_game_window(HWND hwnd, LPARAM lParam) {
-    auto* search = reinterpret_cast<WindowSearch*>(lParam);
+    auto* result = reinterpret_cast<HWND*>(lParam);
     DWORD pid; GetWindowThreadProcessId(hwnd, &pid);
     if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return TRUE;
     if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE; // owned popups/tooltips
     char cls[256]; GetClassNameA(hwnd, cls, sizeof(cls));
     if (strcmp(cls, "ConsoleWindowClass") == 0) return TRUE;
     char title[256]; GetWindowTextA(hwnd, title, sizeof(title));
-    if (strstr(title, "Stellaris")) { search->titled = hwnd; return FALSE; }
-    if (!search->fallback) search->fallback = hwnd;
+    if (strstr(title, "Stellaris")) { *result = hwnd; return FALSE; }
     return TRUE;
 }
 
 static HWND wait_for_game_window() {
-    // Preserve the Phase 2 fallback for renamed windows. Phase 1 must
-    // never send keyboard input to arbitrary splash or helper windows.
-    const int TOTAL_WAIT_MS = 120000, FALLBACK_AFTER_MS = 20000, STEP_MS = 500;
+    // A helper or splash window can belong to a different thread. Never
+    // run the engine self-test or send input on an arbitrary window.
+    const int TOTAL_WAIT_MS = 120000, STEP_MS = 500;
     for (int waited = 0; waited < TOTAL_WAIT_MS; waited += STEP_MS) {
-        WindowSearch s;
-        EnumWindows(find_game_window, (LPARAM)&s);
-        if (s.titled) return s.titled;
-        if (console_is_direct() && s.fallback && waited >= FALLBACK_AFTER_MS) {
-            char title[256] = {}; GetWindowTextA(s.fallback, title, sizeof(title));
-            ap_log("Deferred init: no window titled 'Stellaris' after %ds; using '%s'",
-                   waited / 1000, title);
-            return s.fallback;
-        }
+        HWND result = nullptr;
+        EnumWindows(find_game_window, reinterpret_cast<LPARAM>(&result));
+        if (result) return result;
         Sleep(STEP_MS);
     }
     return nullptr;
@@ -129,12 +133,20 @@ static HWND wait_for_game_window() {
 static DWORD deferred_init_body() {
     Sleep(3000);
     ap_log("Deferred init: starting...");
-    if (!console_init()) ap_log("Deferred init: console_init failed");
+    if (!console_init(locate_engine())) {
+        ap_log("Deferred init: console_init failed");
+        bridge_start(); // Keep status available for diagnostics.
+        return 1;
+    }
     bridge_start();
     ap_log("Deferred init: waiting for game window...");
     HWND hwnd = wait_for_game_window();
     if (!hwnd) { console_stop(); ap_log("Deferred init: game window not found after 120s"); return 1; }
 
+    return attach_game_window(hwnd) ? 0 : 2;
+}
+
+bool attach_game_window(HWND hwnd) {
     char cls[256] = {}; GetClassNameA(hwnd, cls, sizeof(cls));
     char title[256] = {}; GetWindowTextA(hwnd, title, sizeof(title));
     BOOL isUnicode = IsWindowUnicode(hwnd);
@@ -146,37 +158,27 @@ static DWORD deferred_init_body() {
     // distinguish "previous WndProc was 0" (impossible for a normal
     // window — would mean failure) from "previous WndProc was non-zero"
     // (success). Use the variant matching the window's character set.
+    AcquireSRWLockExclusive(&g_installLock);
     SetLastError(0);
     LONG_PTR prev = isUnicode
         ? SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)AP_WndProc)
         : SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)AP_WndProc);
     DWORD err = GetLastError();
     g_originalWndProc = (WNDPROC)prev;
+    if (prev) g_gameWindow = hwnd;
+    ReleaseSRWLockExclusive(&g_installLock);
 
     if (!prev) {
         console_stop();
         ap_log("Deferred init: FAILED to subclass WndProc, error=%lu. Queue disabled.", err);
-        return 2;
+        return false;
     }
-    g_gameWindow = hwnd; // publish only once the window subclass is installed
-    const UINT interval = console_is_direct() ? ENGINE_TICK_MS : INPUT_TICK_MS;
-    UINT_PTR timerId = SetTimer(hwnd, AP_TIMER_ID, interval, nullptr);
-    if (timerId == 0) {
-        ap_log("Deferred init: SetTimer FAILED — GetLastError=%lu",
-               GetLastError());
-        if (!console_is_direct()) {
-            console_stop();
-            ap_log("Deferred init: Phase 1 needs the window timer. Input disabled.");
-            return 3;
-        }
-        ap_log("Deferred init: timer-driven queue drain BROKEN — only "
-               "FLUSH dispatch will work");
-    } else {
-        ap_log("Deferred init: WndProc subclassed and %dms timer armed",
-               interval);
+    if (!PostMessageW(hwnd, WM_AP_ARM, AP_TIMER_ID, 0)) {
+        console_stop();
+        ap_log("Deferred init: cannot post timer setup (%lu). Queue disabled.", GetLastError());
+        return false;
     }
-    ap_log("Deferred init: complete — bridge is operational (%s)", console_status().c_str());
-    return 0;
+    return true;
 }
 
 // SEH wrapper (no C++ objects here): an unexpected fault during init must

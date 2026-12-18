@@ -4,7 +4,19 @@
 #include <string>
 #include <vector>
 
-bool console_init();
+// The scanner resolves all three functions or none. Passing them as a
+// group also lets the dispatch test supply instrumented stand-ins.
+struct EngineFunctions {
+    void* (__fastcall* construct)(void*, const char*) = nullptr;
+    void  (__fastcall* execute)(void*) = nullptr;
+    void  (__fastcall* destruct)(void*) = nullptr;
+
+    bool complete() const { return construct && execute && destruct; }
+};
+
+EngineFunctions locate_engine();
+bool console_init(EngineFunctions engine);
+bool console_activate(HWND window);
 bool console_queue_commands(const std::vector<std::string>& commands);
 int console_process_queue(HWND window, bool timer);
 void console_observe_input(UINT msg, WPARAM wp, LPARAM lp);

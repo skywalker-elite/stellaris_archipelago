@@ -10,7 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # VC++ redistributable dependency.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-add_library(version SHARED
+set(BRIDGE_SOURCES
     src/dllmain.cpp
     src/proxy.cpp
     src/bridge.cpp
@@ -18,7 +18,7 @@ add_library(version SHARED
     src/logging.cpp
 )
 
-target_sources(version PRIVATE version.def)
+add_library(version SHARED ${BRIDGE_SOURCES} version.def)
 
 target_compile_definitions(version PRIVATE
     WIN32_LEAN_AND_MEAN
@@ -55,6 +55,15 @@ if(BUILD_TESTING)
     target_compile_definitions(user_dir_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(user_dir_test PRIVATE shell32 ole32)
     add_test(NAME user_dir_test COMMAND user_dir_test)
+
+    add_executable(dispatch_test tests/dispatch_test.cpp ${BRIDGE_SOURCES})
+    target_include_directories(dispatch_test PRIVATE src)
+    target_compile_definitions(dispatch_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(dispatch_test PRIVATE user32 shell32 ole32)
+    add_test(NAME phase2_dispatch COMMAND dispatch_test "-userdir=$<TARGET_FILE_DIR:dispatch_test>")
+    add_test(NAME phase2_fallback COMMAND dispatch_test "-userdir=$<TARGET_FILE_DIR:dispatch_test>" bad-layout)
+
+    set_tests_properties(phase2_dispatch phase2_fallback PROPERTIES TIMEOUT 15)
 
     # Host process for scripts/check_dll_pipe.py (drives the real pipe server).
     add_executable(pipe_host tests/pipe_host.cpp)

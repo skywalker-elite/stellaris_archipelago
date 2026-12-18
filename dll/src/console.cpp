@@ -16,6 +16,7 @@
 // the DLL falls back to Phase 1 rather than risk calling the wrong function.
 
 #include "console.h"
+#include "bridge.h"
 #include "logging.h"
 #include "scanner.h"
 #include <windows.h>
@@ -35,7 +36,7 @@ namespace fs = std::filesystem;
 // std::string (inline buffer or heap pointer at 0x10, size at 0x20,
 // capacity at 0x28 — 0xF while the inline buffer is in use), preceded by
 // a 16-byte header. Total 0x30 bytes; we allocate 0x38 for safety.
-struct EngineString {
+struct alignas(uint64_t) EngineString {
     uint8_t data[0x38];
 };
 static const size_t ES_DATA = 0x10, ES_SIZE = 0x20, ES_CAPACITY = 0x28;
@@ -45,14 +46,9 @@ static const uint64_t ES_SSO_CAPACITY = 0xF;
 //   StringConstruct: RCX = EngineString*, RDX = const char*
 //   ExecuteCommand:  RCX = EngineString*
 //   StringDestruct:  RCX = EngineString*
-using StringConstructFn = void* (__fastcall*)(void* buf, const char* text);
-using ExecuteCommandFn  = void  (__fastcall*)(void* buf);
-using StringDestructFn  = void  (__fastcall*)(void* buf);
-
-static StringConstructFn g_fnStringConstruct = nullptr;
-static ExecuteCommandFn  g_fnExecuteCommand  = nullptr;
-static StringDestructFn  g_fnStringDestruct  = nullptr;
-static bool g_phase2_ready = false;
+static EngineFunctions g_engine;  // immutable after initialization
+enum class Mode { Off, Pending, Testing, Input, Direct };
+static std::atomic<Mode> g_mode{Mode::Off};
 
 // Counters for STATUS.
 static std::atomic<long> g_executed{0};
@@ -153,7 +149,7 @@ static bool send_step(HWND window, phase1::Step step) {
 }
 
 void console_observe_input(UINT msg, WPARAM wp, LPARAM lp) {
-    if (g_phase2_ready) return;
+    if (g_mode != Mode::Input) return;
     if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !wp) ||
         (msg == WM_SIZE && wp == SIZE_MINIMIZED)) {
         g_delivery.interrupt();
@@ -193,7 +189,7 @@ static uintptr_t locate(HMODULE exe, const char* name, const char* pattern) {
 static bool selftest_string_fns_seh(const char* text, size_t len) {
     EngineString buf = {};
     __try {
-        g_fnStringConstruct(&buf, text);
+        g_engine.construct(&buf, text);
         uint64_t size = *(const uint64_t*)(buf.data + ES_SIZE);
         uint64_t capacity = *(const uint64_t*)(buf.data + ES_CAPACITY);
         const char* data = capacity > ES_SSO_CAPACITY
@@ -201,7 +197,7 @@ static bool selftest_string_fns_seh(const char* text, size_t len) {
             : (const char*)(buf.data + ES_DATA);
         bool ok = size == len && capacity >= len && data != nullptr
                   && memcmp(data, text, len) == 0 && data[len] == 0;
-        g_fnStringDestruct(&buf);
+        g_engine.destruct(&buf);
         return ok;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -211,9 +207,9 @@ static bool selftest_string_fns_seh(const char* text, size_t len) {
 static bool execute_one_seh(const char* cmd, DWORD* code) {
     EngineString buf = {};
     __try {
-        g_fnStringConstruct(&buf, cmd);
-        g_fnExecuteCommand(&buf);
-        g_fnStringDestruct(&buf);
+        g_engine.construct(&buf, cmd);
+        g_engine.execute(&buf);
+        g_engine.destruct(&buf);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *code = GetExceptionCode();
@@ -241,10 +237,12 @@ static bool phase2_selftest() {
     return true;
 }
 
-static void phase2_execute_batch(const std::vector<std::string>& commands) {
+static int phase2_execute_batch(const std::vector<std::string>& commands) {
     int succeeded = 0;
     int crashed = 0;
     for (const auto& cmd : commands) {
+        // ExecuteCommand can pump WM_DESTROY while this batch is active.
+        if (!console_is_direct()) break;
         DWORD code = 0;
         // SEH around the engine call. ExecuteCommand can crash if the
         // command requires game state that doesn't exist (e.g.
@@ -268,11 +266,13 @@ static void phase2_execute_batch(const std::vector<std::string>& commands) {
         }
     }
     g_executed += succeeded;
-    g_failed += crashed;
+    g_failed += static_cast<long>(commands.size()) - succeeded;
     ap_log("Console: Phase 2 — executed %d/%zu command(s) directly%s",
            succeeded, commands.size(),
            crashed ? " (some commands triggered exceptions, see above)" : "");
-    // A caught engine exception must never trigger automatic replay.
+    // Report only successful calls. A caught engine exception must never
+    // trigger automatic replay of this batch.
+    return succeeded;
 }
 
 // =========================================================================
@@ -282,7 +282,6 @@ static void phase2_execute_batch(const std::vector<std::string>& commands) {
 
 static std::vector<std::string> g_commandQueue;
 static std::mutex g_queueMutex;
-static std::atomic<bool> g_ready{false};
 static std::atomic<long> g_submitted{0};
 static std::atomic<size_t> g_inFlight{0};
 
@@ -290,67 +289,70 @@ static std::atomic<size_t> g_inFlight{0};
 // Public interface
 // =========================================================================
 
-bool console_init() {
-    // Try Phase 2: pattern scan for engine functions
-    HMODULE exe = GetModuleHandleA(nullptr);
-    if (exe) {
-        size_t nsec = executable_sections(exe).size();
-        ap_log("Console: scanning %zu executable section(s) of the game image", nsec);
-        uintptr_t addrExecute   = locate(exe, "ExecuteCommand", PAT_EXECUTE_COMMAND);
-        uintptr_t addrConstruct = locate(exe, "StringConstruct", PAT_STRING_CONSTRUCT);
-        uintptr_t addrDestruct  = locate(exe, "StringDestruct", PAT_STRING_DESTRUCT);
+EngineFunctions locate_engine() {
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return {};
+    EngineFunctions engine;
+    engine.execute = reinterpret_cast<decltype(engine.execute)>(
+        locate(exe, "ExecuteCommand", PAT_EXECUTE_COMMAND));
+    engine.construct = reinterpret_cast<decltype(engine.construct)>(
+        locate(exe, "StringConstruct", PAT_STRING_CONSTRUCT));
+    engine.destruct = reinterpret_cast<decltype(engine.destruct)>(
+        locate(exe, "StringDestruct", PAT_STRING_DESTRUCT));
+    if (engine.complete()) return engine;
+    ap_log("Console: Phase 2 pattern scan failed. Falling back to Phase 1 (SendInput)");
+    return {};
+}
 
-        if (addrExecute && addrConstruct && addrDestruct) {
-            g_fnExecuteCommand  = (ExecuteCommandFn)addrExecute;
-            g_fnStringConstruct = (StringConstructFn)addrConstruct;
-            g_fnStringDestruct  = (StringDestructFn)addrDestruct;
-            if (phase2_selftest()) {
-                g_phase2_ready = true;
-                ap_log("Console: Phase 2 READY — direct engine calls");
-            } else {
-                g_fnExecuteCommand = nullptr;
-                g_fnStringConstruct = nullptr;
-                g_fnStringDestruct = nullptr;
-                ap_log("Console: Phase 2 disabled — engine string layout differs from "
-                       "what this build expects (game update?)");
-            }
-        } else {
-            ap_log("Console: Phase 2 pattern scan failed — the game binary has probably "
-                   "changed; the PAT_* signatures in console.cpp need refreshing");
-        }
-        if (!g_phase2_ready) ap_log("Console: falling back to Phase 1 (SendInput)");
-    }
-
+bool console_init(EngineFunctions engine) {
     std::string error;
     if (!resolve_user_dir(g_userDir, error)) {
-        g_userDir.clear();
         ap_log("Console: user directory unavailable: %s", error.c_str());
-        if (!g_phase2_ready) return false;
-    } else {
-        ap_log("Console: game user directory: %s", g_userDir.u8string().c_str());
+        return false;
     }
-    g_ready = true;
+    ap_log("Console: game user directory: %s", g_userDir.u8string().c_str());
+    g_engine = engine;
+    // Scanning is read-only. Even the string self-test calls game code,
+    // so leave it to the owner of the hooked window during timer setup.
+    g_mode = Mode::Pending;
     return true;
 }
 
-bool console_is_ready() { return g_ready; }
-bool console_is_direct() { return g_phase2_ready; }
+bool console_activate(HWND window) {
+    if (!is_game_window(window) ||
+            GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return false;
+    Mode expected = Mode::Pending;
+    if (!g_mode.compare_exchange_strong(expected, Mode::Testing)) return false;
+    const bool direct = g_engine.complete() && phase2_selftest();
+    // A nested message can destroy the window while the self-test is running.
+    expected = Mode::Testing;
+    if (!g_mode.compare_exchange_strong(expected, direct ? Mode::Direct : Mode::Input))
+        return false;
+    if (direct) ap_log("Console: Phase 2 READY on game thread %lu", GetCurrentThreadId());
+    else if (g_engine.complete()) ap_log("Console: string self-test failed. Falling back to Phase 1 (SendInput)");
+    return direct;
+}
+
+static bool ready(Mode mode) { return mode == Mode::Input || mode == Mode::Direct; }
+bool console_is_ready() { return ready(g_mode); }
+bool console_is_direct() { return g_mode == Mode::Direct; }
 fs::path console_user_dir() { return g_userDir; }
-void console_stop() { g_ready = false; }
+void console_stop() { g_mode = Mode::Off; }
 
 std::string console_status() {
     std::lock_guard<std::mutex> lock(g_queueMutex);
-    const char* mode = !g_ready ? "none" : (g_phase2_ready ? "phase2" : "phase1");
+    const Mode state = g_mode.load();
+    const char* mode = !ready(state) ? "none" : (state == Mode::Direct ? "phase2" : "phase1");
     char buf[192];
     snprintf(buf, sizeof(buf), "mode=%s ready=%d queued=%zu executed=%ld failed=%ld submitted=%ld",
-             mode, g_ready ? 1 : 0, g_commandQueue.size() + g_inFlight.load(),
+             mode, ready(state) ? 1 : 0, g_commandQueue.size() + g_inFlight.load(),
              g_executed.load(), g_failed.load(), g_submitted.load());
     return buf;
 }
 
 bool console_queue_commands(const std::vector<std::string>& commands) {
     std::lock_guard<std::mutex> lock(g_queueMutex);
-    if (!g_ready) return false;
+    if (!console_is_ready()) return false;
     g_commandQueue.insert(g_commandQueue.end(), commands.begin(), commands.end());
     return true;
 }
@@ -391,7 +393,7 @@ static int advance_input(HWND window) {
 }
 
 int console_process_queue(HWND window, bool timer) {
-    if (!g_ready || !may_drain(g_phase2_ready, timer,
+    if (!is_game_window(window) || !console_is_ready() || !may_drain(console_is_direct(), timer,
             GetWindowThreadProcessId(window, nullptr), GetCurrentThreadId())) return 0;
 
     // Engine calls can pump nested window messages. Never drain recursively.
@@ -399,14 +401,13 @@ int console_process_queue(HWND window, bool timer) {
     if (executing) return 0;
     executing = true;
     int count = 0;
-    if (g_phase2_ready) {
+    if (console_is_direct()) {
         std::vector<std::string> batch;
         {
             std::lock_guard<std::mutex> lock(g_queueMutex);
             batch.swap(g_commandQueue);
         }
-        count = static_cast<int>(batch.size());
-        if (count) phase2_execute_batch(batch);
+        if (!batch.empty()) count = phase2_execute_batch(batch);
     } else {
         count = advance_input(window);
     }

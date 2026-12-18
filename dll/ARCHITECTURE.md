@@ -13,13 +13,14 @@ engine calls or advances a nonblocking keyboard sequence.
    deferred-init thread (InterlockedCompareExchange, first call wins).
    If the real DLL can't be loaded the proxied functions return
    FALSE/0 instead of aborting the game.
-3. Deferred thread (after 3 s, wrapped in SEH so a fault is logged):
-   console_init → bridge_start → find the game window → subclass its
-   WndProc and arm a timer (200 ms for Phase 2, 30 ms for Phase 1).
-
-Window discovery prefers the visible top-level window titled "Stellaris";
-only Phase 2 may fall back to another visible top-level window of the
-same process after 20 s. Phase 1 requires a matching title.
+3. The deferred thread resolves the game profile, scans executable
+   sections, starts the diagnostic pipe and waits up to 120 seconds for a
+   visible, unowned window in the current process with "Stellaris" in
+   its title. It subclasses that window and posts a setup message.
+4. The window owner arms the timer and, if all three patterns matched,
+   runs the string tests. Until this finishes, STATUS reports ready=0
+   and the pipe rejects command writes. A missing window or invalid
+   profile leaves delivery disabled.
 
 ## Command Execution
 
@@ -44,17 +45,18 @@ falls back to Phase 1 and says why in the log:
   layout (MSVC std::string at +0x10: data, size at +0x20, capacity at
   +0x28).
 
-Commands run on the game thread: the 200 ms WM_TIMER drains the queue,
-and FLUSH from the pipe thread is marshalled with SendMessageTimeout
-(5 s, below the client's 10 s pipe timeout, so a busy game thread yields
-"queued" rather than a client-side timeout). Each command runs inside
-SEH; an exception is logged with the offending command and counted, and
-the batch is never re-queued (the same command would throw again).
+The same window thread runs both the self-test and command batches.
+A 200 ms timer drains pending commands. FLUSH uses SendMessageTimeout
+with a 5 s limit. A timeout cannot tell whether a call already started.
+The timer can still drain work left in the queue. An active batch runs
+once, even if engine code pumps nested messages. The DLL logs exceptions,
+counts only calls that returned successfully, and stops dispatch on
+window destruction. It never puts an ambiguous batch back on the queue.
 
 ### Phase 1 — SendInput Fallback
 
 The DLL resolves the game's explicit `-userdir` or uses the Documents known
-folder. Invalid explicit paths disable Phase 1. Keep Stellaris foregrounded
+folder. Invalid explicit paths disable delivery. Keep Stellaris foregrounded
 with the console closed and avoid typing during input. A timer advances a
 single FIFO batch one step at a time, returning to the message pump between
 grave, backspace, `run ap_bridge_commands.txt`, Enter and grave. Neither
@@ -91,10 +93,10 @@ confirms an effect in the save. The Python bridge still persists processed
 indices after pipe acceptance. A failed or deferred batch may therefore
 lose items. Blind replay risks duplicate grants.
 
-The Python client (`client/pipe_client.py`) exposes STATUS as
-`PipeClient.status()`. The bridge logs the mode once per game session and
-warns when the SendInput fallback is active; the dashboard's Test Pipe
-shows the same.
+On each delivery connection the Python client checks STATUS and compares
+PROFILE with its own directory using filesystem identity. A mismatched
+profile, missing PROFILE response or unready DLL blocks delivery. The
+dashboard's Test Pipe does the same checks without granting any items.
 
 ## Logging
 
@@ -104,11 +106,12 @@ rotated to `.old` above 2 MB.
 
 ## AOB Patterns
 
-Patterns are derived from Ghidra analysis of stellaris.exe. If a game
-update breaks them, only the PAT_* strings in console.cpp need updating —
-find the same functions in the new binary and rebuild the signatures.
-The log tells you which one failed and whether it was missing or
-ambiguous.
+A missing or ambiguous match disables Phase 2 before dispatch. For
+example, on a 4.6.2 (9281) executable the existing constructor pattern
+had zero matches and the destructor had three. Recompiling cannot fix
+that. Require independent evidence for the functions, calling convention
+and layout on a specific build before changing patterns. Never skip the
+uniqueness checks or either string test.
 
 ## Build and test
 
@@ -122,6 +125,10 @@ cmake --build build-test --config Release
 ctest --test-dir build-test -C Release --output-on-failure
 python ..\scripts\check_dll_pipe.py            # pipe protocol via a host process
 ```
+
+The dispatch tests use real Win32 messages with stand-in engine functions.
+The pipe host supplies a disabled, minimized window and a temporary profile.
+Neither exercises the game or proves that a command took effect.
 
 Use a fresh source build for these tests. The checked-in prebuilt DLL
 may predate these changes. Follow the release workflow for distribution.

@@ -18,7 +18,19 @@ int main(int argc, char** argv) {
     DWORD size = fn("C:\\Windows\\System32\\kernel32.dll", &handle);
     printf("GetFileVersionInfoSizeA via proxy -> %lu (nonzero means the real DLL was loaded)\n", size);
     fflush(stdout);
-    Sleep((DWORD)atoi(argv[2]) * 1000);
+    // Exercise actual deferred window discovery and timer setup. Keep
+    // the window disabled and minimized so it can never receive input.
+    HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"STATIC", L"Stellaris pipe test", WS_POPUP | WS_DISABLED | WS_MINIMIZE | WS_VISIBLE,
+        0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!window || !IsIconic(window) || IsWindowEnabled(window)) return 1;
+    const auto deadline = GetTickCount64() + (DWORD)atoi(argv[2]) * 1000;
+    while (GetTickCount64() < deadline) {
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 100, QS_ALLINPUT);
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    }
+    DestroyWindow(window);
     printf("host exiting\n");
     return size ? 0 : 1;
 }
