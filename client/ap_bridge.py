@@ -36,6 +36,7 @@ from typing import Dict, List, Optional, Set
 # Make sibling modules (tech_catalog, slot_generator) importable when the
 # bridge is launched from any cwd.
 sys.path.insert(0, str(Path(__file__).parent))
+from mod_installer import verify_mod  # noqa: E402
 from tech_catalog import (  # noqa: E402
     TECH_CATALOG,
     by_key as _tech_by_key,
@@ -173,8 +174,6 @@ _STATIC_TECH_LOCATION_IDS: Set[int] = {
 
 
 def find_stellaris_dir() -> Path:
-    # Shared marker-based detection (client/ap_paths.py): prefers the
-    # directory with recent game activity, honors STELLARIS_USER_DIR.
     from ap_paths import find_stellaris_user_dir
     return find_stellaris_user_dir(fallback=True)
 
@@ -355,11 +354,10 @@ class StellarisAPBridge:
 
         logger.info(f"Stellaris user dir: {self.stellaris_dir}")
         logger.info(f"Tailing: {self.log_path}")
-        if not (self.mod_dir / "descriptor.mod").exists():
-            logger.warning(
-                f"The Archipelago mod is not installed at {self.mod_dir} — "
-                "run 'python setup.py install' (or use the dashboard) "
-                "before starting Stellaris.")
+        problems = verify_mod(self.stellaris_dir)
+        if problems:
+            raise SystemExit("Repair the mod before connecting (python setup.py install): "
+                             + "; ".join(problems))
 
         while self.running:
             urls = [working_url] if working_url else url_candidates
@@ -738,11 +736,11 @@ class StellarisAPBridge:
                 "location_type": loc_type,
             })
 
-        if not (self.mod_dir / "descriptor.mod").exists():
-            logger.error(
-                f"Mod not installed at {self.mod_dir} — generating AP techs "
-                "anyway, but Stellaris won't see them until you run "
-                "'python setup.py install' and enable the mod in the launcher.")
+        problems = verify_mod(self.stellaris_dir)
+        if problems:
+            logger.error("Generation stopped. Repair the mod and reconnect: %s", "; ".join(problems))
+            self.running = False
+            return
 
         # Generate mod files
         from slot_generator import generate_mod_files
@@ -774,7 +772,8 @@ class StellarisAPBridge:
             logger.info("=" * 60)
             logger.info("")
         else:
-            logger.error("Failed to generate dynamic tech files!")
+            logger.error("Failed to generate dynamic tech files! Do not launch with stale files.")
+            self.running = False
 
     # ---- Thread 2: Pipe sender ----
     def _sender_thread(self):
@@ -1124,7 +1123,10 @@ def main():
     parser.add_argument("--password", default="", help="Room password")
     args = parser.parse_args()
 
-    bridge = StellarisAPBridge(args.server, args.slot, args.password)
+    try:
+        bridge = StellarisAPBridge(args.server, args.slot, args.password)
+    except ValueError as exc:
+        parser.error(str(exc))
     bridge.run()
 
 

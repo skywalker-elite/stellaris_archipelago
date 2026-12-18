@@ -46,6 +46,8 @@ def _read_process_output(name, proc):
     """Background thread to read subprocess output."""
     for line in iter(proc.stdout.readline, ''):
         if line:
+            if name == "bridge" and _processes[name] is proc and "DYNAMIC TECHS GENERATED!" in line:
+                _generated.set()
             _process_logs[name].append(line.strip())
             # Keep last 200 lines
             if len(_process_logs[name]) > 200:
@@ -54,14 +56,16 @@ def _read_process_output(name, proc):
 
 sys.path.insert(0, str(CLIENT_DIR))
 
-# Shared marker-based detection (client/ap_paths.py): prefers the user
-# dir with recent game activity, honors STELLARIS_USER_DIR/GAME_DIR.
+# Shared profile detection and installation checks.
 from ap_paths import find_stellaris_user_dir as _find_user_dir  # noqa: E402
 from ap_paths import find_stellaris_game_dir as _find_game_dir  # noqa: E402
-from ap_paths import find_bridge_dll  # noqa: E402
-from mod_installer import install_mod  # noqa: E402
+from ap_paths import find_bridge_dll, use_direct_launch  # noqa: E402
+from launch_monitor import LaunchMonitor  # noqa: E402
+from mod_installer import install_mod, verify_mod  # noqa: E402
 import game_setup  # noqa: E402
 
+_generated = threading.Event()
+_launch_monitor = None
 BRIDGE_SETTINGS_FILE = "ap_bridge_settings.json"
 
 
@@ -70,7 +74,7 @@ def find_stellaris_user_dir():
 
 
 def find_stellaris_game_dir():
-    return _find_game_dir(require="data")
+    return _find_game_dir(require="exe")
 
 
 # =============================================================================
@@ -357,7 +361,13 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        global _launch_monitor
         path = urlparse(self.path).path
+        if path in ("/api/set-launch-option", "/api/enable-mod"):
+            profile = find_stellaris_user_dir()
+            if profile and use_direct_launch(profile):
+                self._json_response({"error": "Direct launch skips Steam and launcher settings."}, 400)
+                return
 
         if path == "/api/install":
             self._api_install()
@@ -372,7 +382,21 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._json_response(game_setup.enable_mod_in_launcher(user_dir))
         elif path == "/api/launch-game":
-            self._json_response(game_setup.launch_stellaris())
+            profile = find_stellaris_user_dir()
+            if not profile:
+                self._json_response({"error": "Stellaris user directory not found"}, 400)
+                return
+            if self._bridge_running() and not _generated.is_set():
+                self._json_response({"error": "Wait for the bridge to finish generating AP techs."}, 409)
+                return
+            try:
+                monitor = LaunchMonitor(profile)
+                result = game_setup.launch_stellaris(profile)
+            except OSError as exc:
+                result = {"success": False, "error": str(exc)}
+            if result.get("success"):
+                _launch_monitor = monitor
+            self._json_response(result)
         elif path == "/api/setup-all":
             self._api_setup_all()
         elif path == "/api/bridge-settings":
@@ -437,8 +461,11 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 
         if user_dir:
             mod_dir = user_dir / "mod" / "archipelago_multiworld"
+            result["mod_problems"] = verify_mod(user_dir)
+            result["mod_installed"] = not result["mod_problems"]
+            result["direct"] = use_direct_launch(user_dir)
+            result["load"] = game_setup.load_status(user_dir)
             if mod_dir.exists():
-                result["mod_installed"] = True
                 result["mod_files"] = sum(1 for _ in mod_dir.rglob("*") if _.is_file())
 
             config = user_dir / "ap_tech_config.json"
@@ -455,7 +482,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             dyn = mod_dir / "common" / "technology" / "ap_dynamic_techs.txt"
             if dyn.exists():
                 import re
-                result["dynamic_techs"] = len(re.findall(r'^ap_slot_\d+', dyn.read_text(), re.MULTILINE))
+                result["dynamic_techs"] = len(re.findall(r'^ap_slot_\d+', dyn.read_text(encoding="utf-8"), re.MULTILINE))
 
             err = user_dir / "logs" / "error.log"
             if err.exists():
@@ -471,9 +498,9 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 
         # Setup checklist inputs (see game_setup.py)
         result["python_deps_missing"] = game_setup.missing_python_deps()
-        result["launch_options"] = game_setup.launch_options_status()
+        result["launch_options"] = {} if result.get("direct") else game_setup.launch_options_status()
         result["launcher"] = (
-            game_setup.launcher_status(user_dir) if user_dir
+            game_setup.launcher_status(user_dir) if user_dir and not result.get("direct")
             else {"db_found": False, "registered": False, "enabled": False}
         )
         result["bridge_settings"] = self._load_bridge_settings()
@@ -497,7 +524,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         self._json_response(result)
 
     def _api_scan(self):
-        game_dir = find_stellaris_game_dir()
+        game_dir = _find_game_dir(require="data")
         if not game_dir:
             self._json_response({"error": "Stellaris game directory not found"}, 404)
             return
@@ -522,6 +549,9 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             self._json_response({"error": str(e)}, 500)
 
     def _api_install(self):
+        if game_setup.launcher_running() or self._bridge_running():
+            self._json_response({"error": "Close Stellaris, the launcher and bridge before repair."}, 400)
+            return
         try:
             user_dir = find_stellaris_user_dir()
             if not user_dir:
@@ -541,7 +571,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             techs = config_data.get("techs", config_data)
 
             user_dir = find_stellaris_user_dir()
-            game_dir = find_stellaris_game_dir()
+            game_dir = _find_game_dir(require="data")
             if not user_dir or not game_dir:
                 self._json_response({"error": "Dirs not found"}, 404)
                 return
@@ -702,7 +732,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             self._json_response({"error": str(e)}, 500)
 
-    def _install_dll(self) -> dict:
+    def _install_dll(self, *, automatic=False) -> dict:
         """Copy the bridge DLL next to stellaris.exe (shared by Install DLL
         and Set up everything). Returns a result dict."""
         # A fresh local build takes priority; otherwise fall back to the
@@ -724,6 +754,12 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             dest = game_dir / "version.dll"
             if dest.exists() and dest.read_bytes() == dll.read_bytes():
                 return {"success": True, "path": str(dest), "source": source, "unchanged": True}
+            if automatic and source == "prebuilt":
+                if (DLL_DIR / "src").exists():
+                    return {"success": False, "error": "Build the matching DLL from source first."}
+                if dest.exists():
+                    return {"success": False, "error": "Kept the existing version.dll. Back it up and "
+                                                       "use Install DLL to replace it explicitly."}
             shutil.copy2(dll, dest)
             return {"success": True, "path": str(dest), "source": source}
         except PermissionError:
@@ -749,6 +785,10 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             })
             return ok
 
+        if game_setup.launcher_running() or self._bridge_running():
+            record("Mod files", {"error": "Close Stellaris, the launcher and bridge before setup."})
+            self._json_response({"success": False, "steps": steps})
+            return
         record("Python packages", game_setup.install_python_deps())
 
         user_dir = find_stellaris_user_dir()
@@ -763,7 +803,17 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 record("Mod files", {"success": False, "error": str(e)})
 
-        record("Bridge DLL", self._install_dll())
+        if not steps[-1]["success"]:
+            self._json_response({"success": False, "steps": steps})
+            return
+        record("Bridge DLL", self._install_dll(automatic=True))
+
+        if use_direct_launch(user_dir):
+            load = game_setup.load_status(user_dir)
+            record("Direct launch (-userdir and -logall)", {"success": load["enabled"],
+                                                            "error": load.get("error")})
+            self._json_response({"success": all(s["success"] for s in steps), "steps": steps})
+            return
 
         lo = game_setup.launch_options_status()
         if lo.get("configured"):
@@ -830,6 +880,11 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         if not server or not slot:
             self._json_response({"error": "Enter the AP server address and your slot name first"}, 400)
             return
+        user_dir = find_stellaris_user_dir()
+        problems = verify_mod(user_dir) if user_dir else ["Stellaris user directory not found"]
+        if problems:
+            self._json_response({"error": "Repair the mod first. " + "; ".join(problems)}, 400)
+            return
         # Remember for next time.
         try:
             path = self._bridge_settings_path()
@@ -840,6 +895,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 }, indent=2), encoding="utf-8")
         except Exception:
             pass
+        _generated.clear()
         _process_logs["bridge"] = []
         cmd = [sys.executable, str(CLIENT_DIR / "ap_bridge.py"),
                "--server", server, "--slot", slot]
@@ -847,7 +903,8 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             cmd.extend(["--password", password])
         _processes["bridge"] = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1, cwd=str(CLIENT_DIR)
+            encoding="utf-8", errors="replace", bufsize=1, cwd=str(CLIENT_DIR),
+            env={**os.environ, "STELLARIS_USER_DIR": str(user_dir), "PYTHONIOENCODING": "utf-8"}
         )
         threading.Thread(target=_read_process_output, args=("bridge", _processes["bridge"]), daemon=True).start()
         self._json_response({"success": True, "pid": _processes["bridge"].pid, "server": server, "slot": slot})
@@ -995,8 +1052,13 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             self._json_response({"error": str(e)}, 500)
 
+    @staticmethod
+    def _bridge_running():
+        proc = _processes["bridge"]
+        return proc is not None and proc.poll() is None
+
     def _api_bridge_status(self):
-        result = {}
+        result = {"launch": _launch_monitor.status() if _launch_monitor else None}
         for name in ["bridge", "mock"]:
             proc = _processes.get(name)
             running = proc is not None and proc.poll() is None
@@ -1207,14 +1269,19 @@ function App() {
         addLog((s.success ? "OK   " : "TODO ") + s.step + (s.detail ? " — " + s.detail : ""), s.success ? "ok" : "err");
         if (s.manual) addLog("     Do it by hand: " + s.manual, "info");
       }
-      addLog(d.success ? "Setup complete — you're ready to play." : "Some steps need your attention (see above).", d.success ? "ok" : "err");
+      addLog(d.success ? "Setup complete. Check the game log after launch." : "Some steps need your attention (see above).", d.success ? "ok" : "err");
     } catch(e) { addLog("Setup failed: "+e, "err"); }
     finally { setLoading(p => ({...p, "Set up everything": false})); fetchStatus(); }
   };
 
+  const [launchError, setLaunchError] = useState("");
   const launchGame = async () => {
     const d = await doAction("Launch Stellaris", "/api/launch-game", {method:"POST"});
-    if (d && d.success) addLog("Asked Steam to start Stellaris. Click Play in the Paradox launcher, then load your save.", "info");
+    if (d?.error) setLaunchError(d.error);
+    else if (d?.success) {
+      setLaunchError("");
+      addLog(d.direct ? "Started Stellaris directly with the selected profile." : "Click Play in the Paradox launcher.", "info");
+    }
   };
 
   // Lazy-load the tech catalog (from apworld/stellaris/data/tech_catalog.py)
@@ -1370,8 +1437,8 @@ function App() {
       deps: deps.length === 0,
       mod: !!status.mod_installed,
       dll: !!status.dll_installed,
-      logall: lo.configured === true,
-      launcher: !!la.enabled,
+      logall: !!status.direct || lo.configured === true,
+      launcher: status.direct ? !!status.load?.enabled : !!la.enabled,
       lo, la, deps,
     };
   })() : null;
@@ -1406,7 +1473,7 @@ function App() {
             <h3 style={{display:"flex",alignItems:"center",justifyContent:"space-between"}}>
               <span>Setup Checklist</span>
               {checks && (allReady
-                ? <span style={{fontSize:12,color:"#4dff99",letterSpacing:1}}>READY TO PLAY</span>
+                ? <span style={{fontSize:12,color:"#4dff99",letterSpacing:1}}>SETUP COMPLETE</span>
                 : <button className="btn btn-success" onClick={setupAll} disabled={loading["Set up everything"]}>
                     {loading["Set up everything"] ? "Setting up..." : "Set up everything"}
                   </button>)}
@@ -1417,28 +1484,37 @@ function App() {
                   detail={checks.deps ? "websocket-client and pywin32 are installed" : "Missing: "+checks.deps.join(", ")}
                   action={()=>doAction("Install packages","/api/install-deps",{method:"POST"})} actionLabel="Install" busy={loading["Install packages"]} />
                 <Check ok={checks.mod} label="Mod files in your Stellaris folder"
-                  detail={checks.mod ? status.mod_files+" files in "+status.user_dir : (status.user_dir ? "Not installed yet" : "Stellaris user folder not found — start Stellaris once so it is created")}
+                  detail={checks.mod ? status.mod_files+" files in "+status.user_dir : (status.user_dir ? (status.mod_problems?.join(" · ") || "Not installed yet") : "Stellaris user folder not found — start Stellaris once so it is created")}
                   action={installMod} actionLabel="Install" busy={loading["Install Mod"]} />
                 <Check ok={checks.dll} label="Bridge DLL next to stellaris.exe"
                   detail={checks.dll ? status.game_dir : (status.game_dir ? "Not installed yet (uses the prebuilt version.dll, no compiler needed)" : "Stellaris game folder not found — is it installed through Steam?")}
                   action={()=>doAction("Install DLL","/api/install-dll",{method:"POST"})} actionLabel="Install" busy={loading["Install DLL"]} />
+                {status.direct ? (
+                  <Check ok={checks.launcher} label="Direct launch with -userdir and -logall"
+                    detail={status.load?.error || "Selected in dlc_load.json. Steam and playsets are unchanged."} />
+                ) : <>
                 <Check ok={checks.logall} warn={checks.lo.steam_running} label="Steam launch option -logall"
                   detail={checks.logall ? "Set ("+checks.lo.options+")"
+                    : checks.lo.error ? checks.lo.error
                     : checks.lo.steam_running ? "Can be set automatically once Steam is fully closed (tray icon > Exit). Or by hand: "+checks.lo.manual
                     : !checks.lo.steam_found ? "Steam not found on this PC. "+checks.lo.manual
                     : (checks.lo.note ? checks.lo.note+". " : "")+"Click Set to add it."}
                   action={()=>doAction("Set launch option","/api/set-launch-option",{method:"POST"})} actionLabel="Set" busy={loading["Set launch option"]} />
                 <Check ok={checks.launcher} warn={checks.la.launcher_running} label="Mod enabled in the Paradox launcher"
                   detail={checks.launcher ? "Enabled in playset '"+checks.la.playset+"'"
+                    : checks.la.error ? checks.la.error
                     : checks.la.launcher_running ? "Close the Paradox launcher (and Stellaris) to enable automatically. Or by hand: "+checks.la.manual
                     : !checks.la.db_found ? "Open the Paradox launcher once (it creates its database), close it, then click Enable."
                     : "Not in your active playset"+(checks.la.playset ? " ('"+checks.la.playset+"')" : "")+". Click Enable."}
                   action={()=>doAction("Enable mod","/api/enable-mod",{method:"POST"})} actionLabel="Enable" busy={loading["Enable mod"]} />
+                <Check ok={!!status.load?.enabled} label="Last launcher load list"
+                  detail={status.load?.error || "Selected in dlc_load.json. Check again after Play."} />
+                </>}
               </div>
             )}
             {checks && allReady && (
               <div style={{marginTop:14,padding:"12px 14px",background:"#0a1f10",border:"1px solid #1a4a25",borderRadius:6,fontSize:13,color:"#a0d0b0",lineHeight:1.7}}>
-                Everything is in place. Next: build your YAML in <b>Tech Config</b> / <b>YAML Wizard</b> and send it to your host.
+                Build your YAML in <b>Tech Config</b> / <b>YAML Wizard</b> and send it to your host.
                 When the multiworld is up, go to <b>Bridge</b>, enter the server and your slot name, click <b>Start Bridge</b>, then <b>Launch Stellaris</b>.
               </div>
             )}
@@ -1510,8 +1586,8 @@ function App() {
               1. <b>Set up everything</b> above (once per PC)<br/>
               2. <b>Tech Config</b> → pick techs to randomize (optional), then <b>YAML Wizard</b> → download your YAML and send it to the host with <code style={{background:"#1a2535",padding:"2px 6px",borderRadius:4,color:"#4da6ff"}}>stellaris.apworld</code><br/>
               3. When the host has generated the multiworld: <b>Bridge</b> tab → server, slot, password → <b>Start Bridge</b><br/>
-              4. When the bridge log says <i>DYNAMIC TECHS GENERATED</i>: <b>Launch Stellaris</b>, click Play in the Paradox launcher, start a new game (or load your save) and accept the Archipelago popup<br/>
-              5. Keep this window open while you play. Items arrive after the mod reports in (the next monthly tick); nothing is lost if you close either side<br/>
+              4. When the bridge log says <i>DYNAMIC TECHS GENERATED</i>: <b>Launch Stellaris</b>, click Play if the launcher opens, start a new game (or load your save) and accept the Archipelago popup<br/>
+              5. Keep this window open while you play. Check the mod reports in at the next monthly tick. Pipe submission does not confirm delivery.<br/>
               <span style={{color:"#5a6a80"}}>Scan Techs / Apply Tech Config are only needed to rebuild the vanilla tech overrides after a Stellaris update.</span>
             </div>
           </div>
@@ -1544,7 +1620,7 @@ function App() {
                 Stop Bridge
               </button>
               <button className="btn btn-primary" onClick={launchGame} disabled={loading["Launch Stellaris"]}>
-                Launch Stellaris
+                {status?.direct ? "Launch Stellaris directly" : "Launch Stellaris"}
               </button>
               <span style={{flex:1}}></span>
               <button className="btn" style={{fontSize:12,padding:"6px 12px"}} onClick={()=>doAction("Start Mock","/api/start-mock",{method:"POST"})} disabled={bridgeStatus?.mock?.running}>
@@ -1554,6 +1630,17 @@ function App() {
                 Stop Mock
               </button>
             </div>
+            {(() => {
+              const launch = bridgeStatus?.launch;
+              if (launchError) return <p role="alert">{launchError}</p>;
+              if (!launch) return null;
+              return <div style={{marginTop:12, lineHeight:1.6}}>
+                <div>{launch.error || "Archipelago is selected in dlc_load.json."}</div>
+                <div>{launch.initialized ? "Mod reported in after launch." : launch.fresh
+                  ? "Fresh game.log found. Waiting for the mod. Accept the popup and unpause for a month."
+                  : "Waiting for fresh game.log output. If already playing, check -userdir and -logall."}</div>
+              </div>;
+            })()}
             {(() => {
               const lines = bridgeStatus?.bridge?.log || [];
               const running = bridgeStatus?.bridge?.running;
@@ -1565,8 +1652,8 @@ function App() {
               let text, color, border, bg;
               if (refused) { text = "The server refused the connection — check the server address, slot name and password, then start the bridge again."; color="#ff9a9a"; border="#4a1a1a"; bg="#1f0a0a"; }
               else if (!running) { text = "Bridge stopped."; color="#8090a8"; border="#1a2a40"; bg="#0a0e1a"; }
-              else if (inGame) { text = "Connected and in-game: items are being delivered as they arrive."; color="#a0d0b0"; border="#1a4a25"; bg="#0a1f10"; }
-              else if (generated) { text = "AP techs generated. Launch Stellaris (button above), click Play in the launcher, start or load your game and accept the Archipelago popup. Items arrive after the mod reports in at the next monthly tick."; color="#ffd9a0"; border="#4a3a1a"; bg="#1f160a"; }
+              else if (inGame) { text = "Connected and in-game. Check effects in your save."; color="#a0d0b0"; border="#1a4a25"; bg="#0a1f10"; }
+              else if (generated) { text = "AP techs generated. Launch Stellaris (button above), click Play if the launcher opens, start or load your game and accept the Archipelago popup. Items arrive after the mod reports in at the next monthly tick."; color="#ffd9a0"; border="#4a3a1a"; bg="#1f160a"; }
               else { text = "Connecting and scouting the multiworld..."; color="#a0c0e0"; border="#1a2a40"; bg="#0a0e1a"; }
               return <div style={{marginTop:12,padding:"10px 14px",background:bg,border:"1px solid "+border,borderRadius:6,fontSize:13,color,lineHeight:1.6}}>{text}</div>;
             })()}
@@ -1927,6 +2014,11 @@ ReactDOM.render(React.createElement(App), document.getElementById("root"));
 
 
 def main():
+    try:
+        find_stellaris_user_dir()
+        find_stellaris_game_dir()
+    except ValueError as exc:
+        sys.exit(str(exc))
     print(f"Starting Stellaris AP Dashboard on http://localhost:{PORT}")
     # ThreadingHTTPServer: long-running requests (DLL build takes up to
     # 3 minutes) must not block status polling and other UI actions.

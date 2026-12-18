@@ -77,13 +77,17 @@ const fakeStatus = (overrides) => Object.assign({
 
 const cases = [
   ['setup/loading', {}, 'Loading'],
-  ['setup/ready', { tab: 'setup', status: fakeStatus() }, 'READY TO PLAY'],
+  ['setup/ready', { tab: 'setup', status: fakeStatus() }, 'SETUP COMPLETE'],
   ['setup/not-ready', { tab: 'setup', status: fakeStatus({ mod_installed: false, dll_installed: false, python_deps_missing: ['pywin32'],
       launch_options: { supported: true, steam_found: true, steam_running: true, configured: false, options: '', manual: 'M1' },
       launcher: { db_found: false, launcher_running: true, registered: false, enabled: false, playset: null, manual: 'M2' } }) }, 'Set up everything'],
   ['setup/no-dirs', { tab: 'setup', status: fakeStatus({ user_dir: null, game_dir: null, mod_installed: false, dll_installed: false,
       launch_options: { supported: true, steam_found: false, configured: null, options: '', manual: 'M1' },
       launcher: { db_found: false, registered: false, enabled: false, manual: 'M2' } }) }, 'Steam not found'],
+  ['setup/partial', {tab: 'setup', status: fakeStatus({mod_installed: false, mod_problems: ['missing ap_on_actions.txt']})}, 'missing ap_on_actions.txt'],
+  ['setup/direct', {tab: 'setup', status: fakeStatus({direct: true, load: {enabled: false, error: 'Missing dlc_load.json'}})}, 'Missing dlc_load.json'],
+  ['bridge/log', {tab: 'bridge', status: fakeStatus(), bridge: {launch: {fresh: true, initialized: false}}}, 'Fresh game.log'],
+  ['bridge/confirmed', {tab: 'bridge', status: fakeStatus(), bridge: {launch: {fresh: true, initialized: true}}}, 'Mod reported in after launch'],
   ['bridge/idle', { tab: 'bridge', status: fakeStatus() }, 'Start Bridge'],
   ['bridge/generated', { tab: 'bridge', status: fakeStatus(), bridge: { bridge: { running: true, pid: 1, log: ['DYNAMIC TECHS GENERATED!', 'waiting for Stellaris to report in'] }, mock: { running: false, log: [] } } }, 'AP techs generated'],
   ['bridge/ingame', { tab: 'bridge', status: fakeStatus(), bridge: { bridge: { running: true, pid: 1, log: ['DYNAMIC TECHS GENERATED!', '[log] Stellaris is in-game (mod reported in)'] }, mock: { running: true, pid: 2, log: ['CHECK RECEIVED'] } } }, 'Connected and in-game'],
