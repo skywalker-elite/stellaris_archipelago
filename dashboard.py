@@ -623,7 +623,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             self._json_response({"error": "Windows only"}, 400)
             return
         try:
-            from pipe_client import create_pipe_client, HAS_WIN32
+            from pipe_client import create_pipe_client, delivery_error, HAS_WIN32
 
             # Pre-flight: pywin32 is what actually opens the pipe handle.
             # Without it we can't talk to the DLL at all.
@@ -663,26 +663,19 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                         )
                 self._json_response({"connected": False, "error": error})
                 return
-            ping = p.ping()
-            status = p.status() or {}
-            p.send_effect("add_resource = { energy = 500 }")
-            flushed = p.flush_commands()
-            p.disconnect()
-            mode = status.get("mode")
-            if mode == "phase2":
-                note = "DLL is using direct engine calls (best mode)."
-            elif mode == "phase1":
-                note = ("DLL fell back to typing into the game console (SendInput): the engine "
-                        "signatures don't match this Stellaris version. Items still arrive, but "
-                        "a DLL update is needed for the clean mode.")
-            elif mode == "none":
-                note = "DLL console is not ready — see archipelago_dll.log next to stellaris.exe."
-            else:
-                note = "DLL did not report a mode (older build)."
-            if flushed == -1:
-                note += " The effect is queued; it runs when the game thread is free."
-            self._json_response({"connected": True, "ping": ping, "flushed": flushed,
-                                 "status": status, "note": note})
+            try:
+                ping = p.ping()
+                status = p.status()
+                profile = find_stellaris_user_dir()
+                error = delivery_error(p, status, profile) if profile else "No game profile found"
+                if error:
+                    self._json_response({"connected": True, "error": error})
+                    return
+                self._json_response({"connected": True, "ping": ping, "status": status,
+                                     "note": f"Profile matched ({status['mode']}). "
+                                             "No effect sent. Check the mod heartbeat separately."})
+            finally:
+                p.disconnect()
         except Exception as e:
             self._json_response({"connected": False, "error": str(e)})
 
@@ -1571,12 +1564,12 @@ function App() {
                 {loading["Install DLL"] ? "Installing..." : "Install DLL"}
               </button>
               <button className="btn btn-warn" onClick={testPipe} disabled={loading["Test Pipe"]}>
-                {loading["Test Pipe"] ? "Testing..." : "Test Pipe (+500 EC)"}
+                {loading["Test Pipe"] ? "Testing..." : "Test Pipe"}
               </button>
             </div>
             <div style={{fontSize:12,color:"#6880a0",marginTop:8}}>
               Install DLL uses the prebuilt binary (no compiler needed); Build DLL rebuilds it from source and requires CMake + Visual Studio 2022.
-              Test Pipe sends 500 energy to verify the DLL is working — do this with a save loaded, effects do nothing at the main menu.
+              Test Pipe checks the DLL and game profile. It does not change your save.
             </div>
           </div>
 

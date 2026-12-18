@@ -20,6 +20,7 @@ matching and command execution inside the game.
 """
 
 import subprocess
+import tempfile
 import sys
 import time
 from pathlib import Path
@@ -47,7 +48,9 @@ def main() -> int:
 
     if LOG.exists():
         LOG.unlink()
-    host = subprocess.Popen([str(HOST), str(DLL), "15"], stdout=subprocess.PIPE, text=True)
+    profile = tempfile.TemporaryDirectory(prefix="ap pipe test ")
+    host = subprocess.Popen([str(HOST), str(DLL), "15", f"-userdir={profile.name}"],
+                            stdout=subprocess.PIPE, text=True)
     failures = []
 
     def check(cond, msg):
@@ -75,6 +78,10 @@ def main() -> int:
         check(status.get("mode") in ("phase1", "phase2", "none"), "STATUS mode is a known value")
         # Outside the game the engine patterns must not match the host exe.
         check(status.get("mode") != "phase2", "no false-positive Phase 2 match in a foreign process")
+
+        from pipe_client import delivery_error
+        check(delivery_error(client, status, Path(profile.name)) is None, "matching game profile")
+        check(bool(delivery_error(client, status, REPO)), "reject mismatched profile")
 
         check(client.send_effect("set_country_flag = ap_test"), "EFFECT accepted")
         check(client.send_effect("add_resource = { energy = 1 }"), "second EFFECT accepted")
@@ -104,6 +111,7 @@ def main() -> int:
             host.wait(timeout=30)
         except subprocess.TimeoutExpired:
             host.kill()
+        profile.cleanup()
         out = host.stdout.read() if host.stdout else ""
         print("  host: " + out.strip().replace("\n", " | "))
         # A nonzero code here with "host exiting" printed means the DLL

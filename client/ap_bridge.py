@@ -632,7 +632,7 @@ class StellarisAPBridge:
             base_index = packet.get("index", 0)
             for i, item in enumerate(packet.get("items", [])):
                 idx = base_index + i
-                # processed = delivered to the game; pending = queued for
+                # processed = accepted by the DLL, not confirmed in-game. Pending = queued for
                 # the pipe. An index is only persisted as processed after
                 # the pipe write succeeds, so items received while
                 # Stellaris is closed are retried instead of lost.
@@ -817,7 +817,7 @@ class StellarisAPBridge:
             if self._resync_needed.is_set():
                 self._resync_needed.clear()
                 if self._send_batch_to_pipe(self._state_effects, quiet=True):
-                    logger.info(f"[send] Save state synced ({len(self._state_effects)} flag(s))")
+                    logger.info(f"[send] Save state sent to DLL ({len(self._state_effects)} flag(s))")
                 else:
                     self._resync_needed.set()
                     if retry_count % 12 == 0:
@@ -883,25 +883,25 @@ class StellarisAPBridge:
                 logger.warning(f"  -> NO PIPE (non-Windows): {e}")
             return True  # nothing to deliver to on this platform
 
-        from pipe_client import create_pipe_client
+        from pipe_client import create_pipe_client, delivery_error
         pipe = create_pipe_client()
         if not pipe.connect():
             return False
         try:
+            status = pipe.status()
             if not self._dll_status_logged:
-                self._log_dll_status(pipe.status())
+                self._log_dll_status(status)
+            error = delivery_error(pipe, status, self.stellaris_dir)
+            if error:
+                logger.warning("[send] %s", error)
+                return False
             for effect_cmd in effects:
                 if not pipe.send_effect(effect_cmd):
                     logger.warning(f"  -> PIPE: write failed at '{effect_cmd}', will retry batch")
                     return False
             flushed = pipe.flush_commands()
-            if flushed < 0:
-                # Queued in the DLL but not executed yet (game thread busy
-                # or window not hooked). The DLL's timer drains it; count
-                # the batch as delivered.
-                logger.info(f"  -> PIPE: {len(effects)} effect(s) queued in DLL (deferred execution)")
-            else:
-                logger.info(f"  -> PIPE: {len(effects)} effect(s) sent, {flushed} flushed")
+            logger.info("  -> PIPE: %d effect(s) sent, FLUSH=%d. Execution unconfirmed.",
+                        len(effects), flushed)
             if not quiet:
                 for e in effects:
                     logger.info(f"    {e}")
@@ -913,7 +913,7 @@ class StellarisAPBridge:
         """Tell the player which delivery mode the DLL ended up in."""
         self._dll_status_logged = True
         if not status:
-            logger.warning("  -> DLL did not answer STATUS (old build?) — delivery may still work")
+            logger.warning("  -> DLL did not answer STATUS. Check the installed DLL.")
             return
         mode = status.get("mode")
         summary = " ".join(f"{k}={v}" for k, v in status.items())
@@ -922,8 +922,8 @@ class StellarisAPBridge:
         elif mode == "phase1":
             logger.warning(f"  -> DLL: engine patterns did not match this Stellaris build; "
                            f"using the SendInput fallback, which types into the game console "
-                           f"({summary}). Items still arrive but the game window may flicker. "
-                           f"A DLL update for this game version is needed.")
+                           f"({summary}). Keep the game focused and the console closed. "
+                           "Input submission does not confirm application.")
         else:
             logger.warning(f"  -> DLL: console not ready ({summary}); check archipelago_dll.log "
                            f"next to stellaris.exe")

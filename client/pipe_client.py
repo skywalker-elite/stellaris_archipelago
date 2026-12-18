@@ -9,6 +9,7 @@ The outbound channel (game → client) still uses log file tailing.
 
 import logging
 import time
+from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger("StellarisClient")
@@ -25,6 +26,24 @@ try:
     HAS_WIN32 = True
 except ImportError:
     HAS_WIN32 = False
+
+
+def delivery_error(pipe, status: Optional[dict], user_dir: Path) -> Optional[str]:
+    """Verify the running game's profile on this connection before queuing effects."""
+    if not status or status.get("ready") != "1":
+        return "DLL console not ready. Check archipelago_dll.log before resuming."
+    response = pipe.send_command("PROFILE")
+    if not response or not response.startswith("PROFILE "):
+        return ("Cannot verify the game profile. Install the matching version.dll "
+                "and restart Stellaris.")
+    actual = Path(response.removeprefix("PROFILE "))
+    try:
+        if actual.is_absolute() and actual.samefile(user_dir):
+            return None
+    except OSError:
+        pass
+    return (f"Game profile {actual} does not match bridge profile {user_dir}. "
+            "Check -userdir and STELLARIS_USER_DIR, then restart both.")
 
 
 class PipeClient:
