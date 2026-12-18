@@ -15,17 +15,66 @@ Overrides for unusual setups:
 
 import logging
 import os
+import sys
 from pathlib import Path
 from typing import List, Optional
+from uuid import UUID
 
 logger = logging.getLogger("APPaths")
+
+_PROFILE = Path("Paradox Interactive") / "Stellaris"
+
+
+def _windows_documents() -> Optional[Path]:
+    """Use the same redirected Known Folder as the DLL, even before pip setup."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    folder_id = UUID("FDD39AD0-238F-46AF-ADB4-6C85480369C7")  # FOLDERID_Documents
+    docs = ctypes.c_wchar_p()
+    try:
+        # OleDLL checks the HRESULT and raises OSError on failure.
+        get_path = ctypes.oledll.shell32["SHGetKnownFolderPath"]
+        get_path.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+                             ctypes.POINTER(ctypes.c_wchar_p))
+        get_path(folder_id.bytes_le, 0, None, ctypes.byref(docs))
+        return Path(docs.value) if docs.value else None
+    except OSError as exc:
+        logger.warning("Cannot resolve Windows Documents: %s", exc)
+        return None
+    finally:
+        if docs:
+            free = ctypes.windll.ole32["CoTaskMemFree"]
+            free.argtypes = (ctypes.c_void_p,)
+            free.restype = None
+            free(docs)
+
+
+def _explicit_dir(name: str) -> Optional[Path]:
+    if name not in os.environ:
+        return None
+    path = Path(os.environ[name])
+    if not path.is_absolute() or not path.is_dir():
+        raise ValueError(f"{name} must be an absolute path to an existing directory: "
+                         f"{os.environ[name]!r}")
+    return path
+
+
+def use_direct_launch(user_dir: Path) -> bool:
+    """Steam launch cannot be assumed to inherit the bridge's profile."""
+    if "STELLARIS_USER_DIR" in os.environ:
+        return True
+    if sys.platform != "win32":
+        return False
+    docs = _windows_documents()
+    return docs is None or user_dir != docs / _PROFILE
 
 
 def _user_dir_candidates() -> List[Path]:
     home = Path.home()
     return [
-        home / "Documents" / "Paradox Interactive" / "Stellaris",
-        home / "OneDrive" / "Documents" / "Paradox Interactive" / "Stellaris",
+        home / "Documents" / _PROFILE,
+        home / "OneDrive" / "Documents" / _PROFILE,
     ]
 
 
@@ -49,25 +98,26 @@ def _activity_score(p: Path):
 def find_stellaris_user_dir(fallback: bool = False) -> Optional[Path]:
     """Locate the Stellaris user directory.
 
-    With OneDrive folder redirection both ~/Documents and
-    ~/OneDrive/Documents can contain a Paradox Interactive tree; picking
-    the wrong one means the bridge tails a game.log the game never
-    writes. Prefer the directory with the freshest evidence of use.
+    Prefer an explicit override, then the game's Windows Known Folder.
+    Use recent game activity only to choose between legacy fallbacks.
 
     fallback=True returns the first candidate path even if nothing
     exists yet (callers that need somewhere to write state).
     """
-    env = os.environ.get("STELLARIS_USER_DIR")
-    if env:
-        p = Path(env)
-        if p.exists():
-            logger.info(f"Stellaris user dir (from STELLARIS_USER_DIR): {p}")
-            return p
-        logger.warning(f"STELLARIS_USER_DIR is set but does not exist: {p}")
+    explicit = _explicit_dir("STELLARIS_USER_DIR")
+    if explicit is not None:
+        return explicit
 
-    candidates = [p for p in _user_dir_candidates() if p.exists()]
+    docs = _windows_documents()
+    if docs and (docs / _PROFILE).is_dir():
+        return docs / _PROFILE
+
+    legacy = _user_dir_candidates()
+    candidates = [p for p in legacy if p.is_dir()]
     if not candidates:
-        return _user_dir_candidates()[0] if fallback else None
+        if not fallback:
+            return None
+        return docs / _PROFILE if docs else legacy[0]
     if len(candidates) == 1:
         return candidates[0]
 
@@ -162,25 +212,23 @@ def find_stellaris_game_dir(require: str = "any") -> Optional[Path]:
         "any"  — either marker is enough
     """
     def ok(p: Path) -> bool:
-        if not p.exists():
+        if not p.is_dir():
             return False
-        has_exe = (p / "stellaris.exe").exists()
-        has_data = (p / "common" / "technology").exists()
+        has_exe = (p / "stellaris.exe").is_file()
+        has_data = (p / "common" / "technology").is_dir()
         if require == "exe":
             return has_exe
         if require == "data":
             return has_data
         return has_exe or has_data
 
-    env = os.environ.get("STELLARIS_GAME_DIR")
-    if env:
-        p = Path(env)
+    p = _explicit_dir("STELLARIS_GAME_DIR")
+    if p is not None:
         if ok(p):
             return p
-        logger.warning(
-            f"STELLARIS_GAME_DIR is set but missing the required "
-            f"{require!r} marker: {p}"
-        )
+        marker = {"exe": "stellaris.exe", "data": "common/technology"}.get(
+            require, "stellaris.exe or common/technology")
+        raise ValueError(f"STELLARIS_GAME_DIR is missing {marker}: {p}")
 
     for p in _game_dir_candidates():
         if ok(p):
