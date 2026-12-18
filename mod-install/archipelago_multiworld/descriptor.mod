@@ -4,4 +4,4 @@ tags = {
     "Gameplay"
     "Total Conversion"
 }
-supported_version = "4.*"
+supported_version = "v4.6.*"
