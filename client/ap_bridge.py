@@ -745,8 +745,7 @@ class StellarisAPBridge:
                 "'python setup.py install' and enable the mod in the launcher.")
 
         # Generate mod files
-        from slot_generator import generate_mod_files, clear_dynamic_files
-        clear_dynamic_files(self.mod_dir)
+        from slot_generator import generate_mod_files
 
         tech_count = sum(1 for s in slot_data if s["location_type"] == "tech")
         milestone_count = sum(1 for s in slot_data if s["location_type"] == "milestone")

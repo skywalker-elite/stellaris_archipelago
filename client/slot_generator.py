@@ -27,7 +27,7 @@ Usage:
 
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 logger = logging.getLogger("StellarisClient")
 
@@ -108,6 +108,20 @@ def tech_key_for(location_id: int) -> str:
     return f"ap_slot_{int(location_id)}"
 
 
+def event_id_for(location_id: int) -> str:
+    """Stable notification ID, independent of the seed's selected techs.
+
+    Stellaris 4.6 rejects seven-digit AP IDs as event suffixes. Reserve
+    1..9999 as a conservative budget, not an assumed engine limit. Offset
+    from the first AP location so catalog IDs start at 9001. Never wrap
+    or renumber existing entries if a future catalog outgrows this range.
+    """
+    suffix = location_id - 7_472_000 + 1
+    if not 1 <= suffix <= 9999:
+        raise ValueError(f"AP location {location_id} outside ap_slot_check event range")
+    return f"ap_slot_check.{suffix}"
+
+
 def loc_text(text: str) -> str:
     """Make arbitrary multiworld text safe inside a Stellaris loc string.
 
@@ -149,12 +163,22 @@ def generate_mod_files(
 
     # Clausewitz tech keys/filenames can't carry two slots for one
     # location; the server never sends duplicates, but be defensive.
+    # Validate all IDs before touching the previous seed's scripts or icons.
     seen_ids = set()
+    event_ids = {}
     deduped = []
     for s in slot_data:
-        lid = int(s["location_id"])
-        if lid in seen_ids:
-            continue
+        try:
+            if not isinstance(s["location_id"], (int, str)):
+                raise ValueError("expected an integer")
+            lid = int(s["location_id"])
+            if lid in seen_ids:
+                continue
+            if s.get("location_type", "tech") == "tech":
+                event_ids[lid] = event_id_for(lid)
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.error("Cannot generate AP techs: invalid location ID (%s)", exc)
+            return None
         seen_ids.add(lid)
         deduped.append(s)
     slot_data = deduped
@@ -309,7 +333,7 @@ def generate_mod_files(
 
         # --- Per-slot check event ---
         event_lines.append(f"country_event = {{")
-        event_lines.append(f"    id = ap_slot_check.{loc_id}")
+        event_lines.append(f"    id = {event_ids[loc_id]}")
         event_lines.append(f"    is_triggered_only = yes")
         event_lines.append(f"    title = ap_slot_check.{loc_id}.name")
         event_lines.append(f"    desc = ap_slot_check.{loc_id}.desc")
@@ -324,7 +348,7 @@ def generate_mod_files(
         effect_lines.append(f"ap_on_research_{tech_key} = {{")
         effect_lines.append(f'\tset_country_flag = {sent_flag}')
         effect_lines.append(f'\tlog = "AP_CHECK|{loc_id}|{loc_name}"')
-        effect_lines.append(f"\tcountry_event = {{ id = ap_slot_check.{loc_id} }}")
+        effect_lines.append(f"\tcountry_event = {{ id = {event_ids[loc_id]} }}")
         effect_lines.append(f"}}")
         effect_lines.append(f"")
 
@@ -427,6 +451,9 @@ def generate_mod_files(
             on_action_content, encoding="utf-8"
         )
 
+        # Scripts are overwritten in place. Only obsolete icons need pruning.
+        _remove_stale_icons(icon_dir, {f"ap_slot_{lid}.dds" for lid in event_ids})
+
         logger.info(
             f"Generated {len(tech_slots)} AP slot techs in {mod_dir} "
             f"({len(milestone_slots)} milestones skipped)"
@@ -445,6 +472,13 @@ def generate_mod_files(
         return None
 
 
+def _remove_stale_icons(icon_dir: Path, keep: Set[str]):
+    for icon in icon_dir.glob("ap_slot_*.dds"):
+        if icon.stem[len("ap_slot_"):].isdigit() and icon.name not in keep:
+            icon.unlink()
+            logger.info(f"Removed {icon}")
+
+
 def clear_dynamic_files(mod_dir: Path):
     """Remove previously generated dynamic files."""
     for pattern in [
@@ -461,11 +495,7 @@ def clear_dynamic_files(mod_dir: Path):
 
     # Remove generated icon copies (ap_slot_0.dds, ap_slot_1.dds, ...)
     icon_dir = mod_dir / "gfx" / "interface" / "icons" / "technologies"
-    if icon_dir.exists():
-        for f in icon_dir.glob("ap_slot_*.dds"):
-            if f.name != "ap_slot_tech.dds":  # keep the source icon
-                f.unlink()
-                logger.info(f"Removed {f}")
+    _remove_stale_icons(icon_dir, set())
 
 
 # =========================================================================
