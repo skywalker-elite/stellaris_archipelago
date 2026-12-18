@@ -29,10 +29,18 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import ap_paths
+import mod_installer
+
 STELLARIS_APP_ID = "281990"
 REQUIRED_LAUNCH_OPTION = "-logall"
 MOD_REGISTRY_ID = "mod/archipelago_multiworld.mod"
 MOD_DISPLAY_NAME = "Archipelago Multiworld"
+
+# Steam escapes embedded quotes in VDF strings. Stopping at the first
+# escaped quote can insert -logall inside a quoted profile path.
+_LAUNCH_OPTIONS = re.compile(r'"LaunchOptions"\s*"((?:\\.|[^"\\\r\n])*)"', re.I)
+_USERDIR_ARG = re.compile(r'(?:^|[\s"])-userdir\b', re.I)
 
 MANUAL_LAUNCH_OPTION_STEPS = (
     "In Steam: Library > right-click Stellaris > Properties > General > "
@@ -141,6 +149,13 @@ def _find_app_block(text: str, app_id: str):
     return m.start(), i
 
 
+def _launch_options_match(block: str):
+    match = _LAUNCH_OPTIONS.search(block)
+    if block.lower().count('"launchoptions"') != (1 if match else 0):
+        raise ValueError("Multiple or malformed Steam LaunchOptions entries. Check them manually.")
+    return match
+
+
 def launch_options_status() -> Dict:
     """What Steam currently has as Stellaris launch options."""
     paths = steam_localconfig_paths()
@@ -166,10 +181,21 @@ def launch_options_status() -> Dict:
         result["note"] = "Stellaris has not been launched from Steam on this account yet"
         return result
     block = text[span[0]:span[1]]
-    m = re.search(r'"LaunchOptions"\s*"([^"]*)"', block)
+    try:
+        m = _launch_options_match(block)
+    except ValueError as exc:
+        result["error"] = str(exc)
+        return result
     opts = m.group(1) if m else ""
     result["options"] = opts
     result["configured"] = REQUIRED_LAUNCH_OPTION in opts.split()
+    if _USERDIR_ARG.search(opts):
+        result["error"] = (
+            "Steam launch options contain -userdir. Set STELLARIS_USER_DIR "
+            "to the intended profile and restart for direct launch, or remove "
+            "-userdir from Steam to use the default profile."
+        )
+        result["configured"] = False
     return result
 
 
@@ -198,14 +224,19 @@ def set_launch_option(path: Optional[Path] = None) -> Dict:
                 continue
             start, end = span
             block = text[start:end]
-            m = re.search(r'("LaunchOptions"\s*")([^"]*)(")', block)
+            m = _launch_options_match(block)
+            if m and ('"' in m.group(1) or _USERDIR_ARG.search(m.group(1))):
+                return {"success": False,
+                        "error": "Custom or ambiguous Steam launch options. Check -userdir "
+                                 "and add -logall manually without changing existing arguments.",
+                        "manual": MANUAL_LAUNCH_OPTION_STEPS}
             if m:
-                opts = m.group(2).split()
-                if REQUIRED_LAUNCH_OPTION in opts:
+                opts = m.group(1)
+                if REQUIRED_LAUNCH_OPTION in opts.split():
                     changed.append(str(cfg))
                     continue
-                opts.append(REQUIRED_LAUNCH_OPTION)
-                new_block = block[:m.start(2)] + " ".join(opts) + block[m.end(2):]
+                addition = (" " if opts else "") + REQUIRED_LAUNCH_OPTION
+                new_block = block[:m.end(1)] + addition + block[m.end(1):]
             else:
                 # Insert right after the opening brace, copying the
                 # indentation Steam uses for the sibling keys.
@@ -240,6 +271,15 @@ def _launcher_db(user_dir: Path) -> Path:
     return user_dir / "launcher-v2.sqlite"
 
 
+def _active_playset(con: sqlite3.Connection):
+    rows = con.execute(
+        "select id, name from playsets where isActive = 1 and isRemoved = 0"
+    ).fetchall()
+    if len(rows) != 1:
+        raise ValueError("Select exactly one active playset in the Paradox launcher and retry.")
+    return rows[0]
+
+
 def launcher_status(user_dir: Path) -> Dict:
     """Is the mod registered with the launcher and enabled in the active playset?"""
     db = _launcher_db(user_dir)
@@ -255,23 +295,19 @@ def launcher_status(user_dir: Path) -> Dict:
         result["note"] = "Launcher database not found — open the Paradox launcher once"
         return result
     try:
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
+        con = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
         try:
             mod = con.execute(
                 "select id from mods where gameRegistryId = ?", (MOD_REGISTRY_ID,)
             ).fetchone()
             result["registered"] = mod is not None
-            ps = con.execute(
-                "select id, name from playsets where isActive = 1 and isRemoved = 0"
-            ).fetchone()
-            if ps:
-                result["playset"] = ps[1]
-                if mod:
-                    row = con.execute(
-                        "select enabled from playsets_mods where playsetId = ? and modId = ?",
-                        (ps[0], mod[0]),
-                    ).fetchone()
-                    result["enabled"] = bool(row and row[0])
+            playset_id, result["playset"] = _active_playset(con)
+            if mod:
+                row = con.execute(
+                    "select enabled from playsets_mods where playsetId = ? and modId = ?",
+                    (playset_id, mod[0]),
+                ).fetchone()
+                result["enabled"] = bool(row and row[0])
         finally:
             con.close()
     except Exception as e:
@@ -303,6 +339,8 @@ def enable_mod_in_launcher(user_dir: Path, mod_dir: Optional[Path] = None) -> Di
         backup = _backup(db)
         con = sqlite3.connect(db, timeout=5)
         try:
+            con.execute("BEGIN IMMEDIATE")
+            playset_id, playset_name = _active_playset(con)
             cols = {r[1] for r in con.execute("pragma table_info(mods)")}
             for needed in ("id", "gameRegistryId", "displayName", "dirPath", "status", "source"):
                 if needed not in cols:
@@ -341,22 +379,6 @@ def enable_mod_in_launcher(user_dir: Path, mod_dir: Optional[Path] = None) -> Di
                 )
                 registered_now = True
 
-            ps = con.execute(
-                "select id, name from playsets where isActive = 1 and isRemoved = 0"
-            ).fetchone()
-            if not ps:
-                ps = con.execute(
-                    "select id, name from playsets where isRemoved = 0 order by createdOn limit 1"
-                ).fetchone()
-                if not ps:
-                    return {"success": False,
-                            "error": "No playset exists yet. Open the Paradox launcher once "
-                                     "(it creates one), close it, and retry.",
-                            "manual": MANUAL_ENABLE_MOD_STEPS}
-                con.execute("update playsets set isActive = 0")
-                con.execute("update playsets set isActive = 1 where id = ?", (ps[0],))
-            playset_id, playset_name = ps
-
             existing = con.execute(
                 "select enabled from playsets_mods where playsetId = ? and modId = ?",
                 (playset_id, mod_id),
@@ -389,15 +411,55 @@ def enable_mod_in_launcher(user_dir: Path, mod_dir: Optional[Path] = None) -> Di
 # Launching
 # ---------------------------------------------------------------------------
 
-def launch_stellaris() -> Dict:
-    """Ask Steam to start Stellaris (the Paradox launcher appears as usual)."""
-    if sys.platform != "win32":
-        return {"success": False, "error": "Windows only"}
+def load_status(user_dir: Path) -> Dict:
+    """Read the configured mod list. Only an in-game signal proves loading."""
+    path = user_dir / "dlc_load.json"
     try:
-        os.startfile(f"steam://run/{STELLARIS_APP_ID}")
-        return {"success": True}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+        mods = config.get("enabled_mods") if isinstance(config, dict) else None
+        if not isinstance(mods, list) or not all(isinstance(m, str) for m in mods):
+            raise ValueError("expected an enabled_mods array of strings")
+    except (OSError, ValueError) as exc:
+        return {"enabled": False, "error": f"Check {path}: {exc}"}
+    if MOD_REGISTRY_ID not in [m.replace("\\", "/") for m in mods]:
+        return {"enabled": False, "error": f"Enable {MOD_REGISTRY_ID} in {path} (enabled_mods)."}
+    return {"enabled": True}
+
+
+def launch_stellaris(user_dir: Path) -> Dict:
+    """Start the selected profile without changing Steam or launcher settings."""
+    direct = False
+    try:
+        if sys.platform != "win32":
+            raise ValueError("Windows only")
+        if not user_dir or not user_dir.is_absolute() or not user_dir.is_dir():
+            raise ValueError("Select an existing, absolute Stellaris user directory.")
+        direct = ap_paths.use_direct_launch(user_dir)
+        problems = mod_installer.verify_mod(user_dir)
+        if problems:
+            raise ValueError("Repair the Archipelago installation first: " + "; ".join(problems))
+        if is_running("stellaris.exe"):
+            raise ValueError("Close Stellaris before launching another instance.")
+        if direct:
+            # No launcher to rewrite dlc_load.json in this mode.
+            load = load_status(user_dir)
+            if not load["enabled"]:
+                raise ValueError(load["error"])
+            game_dir = ap_paths.find_stellaris_game_dir(require="exe")
+            if not game_dir:
+                raise ValueError("Set STELLARIS_GAME_DIR to the folder containing stellaris.exe.")
+            subprocess.Popen(
+                [str(game_dir / "stellaris.exe"), f"-userdir={user_dir.as_posix()}", "-logall"],
+                cwd=game_dir,
+            )
+        else:
+            options = launch_options_status()
+            if options.get("error"):
+                raise ValueError(options["error"])
+            os.startfile(f"steam://run/{STELLARIS_APP_ID}")
+        return {"success": True, "direct": direct}
+    except (OSError, ValueError) as exc:
+        return {"success": False, "direct": direct, "error": str(exc)}
 
 
 # ---------------------------------------------------------------------------
