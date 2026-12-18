@@ -94,13 +94,19 @@ def _matches(file: Path, expected: bytes) -> bool:
     return bool(techs) and techs == flags and script.count("{") == script.count("}")
 
 
+def descriptor_error(user_dir: Path, mod_src: Path = MOD_SRC) -> str:
+    """Check for launcher rewrites without having to rescan the mod tree."""
+    problem = _descriptor_error(user_dir / "mod" / DESCRIPTOR, user_dir, mod_src)
+    return f"{DESCRIPTOR}: {problem}" if problem else ""
+
+
 def verify_mod(user_dir: Path, mod_src: Path = MOD_SRC) -> list[str]:
     """Return all detected installation problems, without modifying the profile."""
     root = user_dir / "mod"
     errors = []
-    problem = _descriptor_error(root / DESCRIPTOR, user_dir, mod_src)
+    problem = descriptor_error(user_dir, mod_src)
     if problem:
-        errors.append(f"{DESCRIPTOR}: {problem}")
+        errors.append(problem)
     for relative in STATIC_FILES:
         try:
             expected = _static_bytes(mod_src, relative)

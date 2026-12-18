@@ -61,6 +61,27 @@ class ProfileIntegrationTest(unittest.TestCase):
         self.log.write_bytes(b"new AP_CONNECTED\n")
         self.assertTrue(monitor.status()["initialized"])
 
+    def test_launch_detects_descriptor_rewritten_after_play(self):
+        install_mod(ROOT / "mod-install", self.profile)
+        self.select_mod()
+        monitor = LaunchMonitor(self.profile)
+        self.assertFalse(monitor.status()["error"])
+        path = self.profile / game_setup.MOD_REGISTRY_ID
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            "mod/archipelago_multiworld", "mod/another"),
+            encoding="utf-8")
+        self.assertIn("path should point", monitor.status()["error"])
+
+    def test_generator_failure_exits_unsuccessfully(self):
+        install_mod(ROOT / "mod-install", self.profile)
+        bridge = StellarisAPBridge("localhost", "Stellaris")
+        with self.assertLogs(level="ERROR"), patch("slot_generator.generate_mod_files", return_value=None):
+            bridge._generate_dynamic_techs([])
+        self.assertFalse(bridge.running)
+        with self.assertRaises(SystemExit) as result:
+            bridge.run()
+        self.assertEqual(result.exception.code, 1)
+
     def test_generation_refuses_incomplete_install_before_touching_seed(self):
         install_mod(ROOT / "mod-install", self.profile)
         bridge = StellarisAPBridge("localhost", "Stellaris")
@@ -179,5 +200,13 @@ class ProfileIntegrationTest(unittest.TestCase):
         bridge = StellarisAPBridge("localhost", "Stellaris")
         bridge.ws = Mock()
         bridge._handle_log_line("AP_CHECK|7472030|Enter a Wormhole")
+        for line in ("MAP_CONNECTED", "AP_CONNECTED_OLD", "AP_DEBUG|tech_researched"):
+            bridge._handle_log_line(line)
+        self.assertFalse(bridge._game_active.is_set())
+        for line in ("AP_CONNECTED", "AP_HEARTBEAT"):
+            bridge._handle_log_line(line)
+            self.assertTrue(bridge._game_active.is_set())
+            bridge._on_game_log_reset()
+            self.assertFalse(bridge._game_active.is_set())
         packet = json.loads(bridge.ws.send.call_args.args[0])[0]
         self.assertEqual(packet, {"cmd": "LocationChecks", "locations": [7472030]})

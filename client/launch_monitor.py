@@ -6,6 +6,7 @@ import threading
 from pathlib import Path
 
 from game_setup import load_status
+from mod_installer import descriptor_error
 
 
 class LaunchMonitor:
@@ -61,13 +62,14 @@ class LaunchMonitor:
     def status(self) -> dict:
         with self._lock:
             load = load_status(self.user_dir)
+            problem = descriptor_error(self.user_dir)
             try:
                 self._poll()
             except OSError as exc:
                 return {"error": f"Cannot check game.log: {exc}"}
             return {
                 "selected": load["enabled"],
-                "error": load.get("error"),
+                "error": problem or load.get("error"),
                 "fresh": self._fresh,
                 "initialized": self._initialized,
             }

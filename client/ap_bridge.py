@@ -10,9 +10,8 @@ Delivery model
 Console effects only work while a save is loaded. The DLL pipe exists as
 soon as stellaris.exe starts (main menu included), and an effect executed
 at the main menu is silently lost. So the sender only talks to the pipe
-once the mod has *reported in* for the current game process — any AP_*
-line in game.log (the monthly AP_HEARTBEAT, AP_CONNECTED when the player
-accepts the connection popup, or a check). When game.log is recreated
+once the mod has *reported in* for the current game process via a fresh
+AP_HEARTBEAT or AP_CONNECTED. When game.log is recreated
 (Stellaris restarted) the bridge goes back to waiting, and the first
 report from the new process triggers a resync of all persistent state
 (goal flag, tech-blocking flags, EnergyLink flag) before any items.
@@ -304,6 +303,7 @@ class StellarisAPBridge:
         self.mod_dir = self.stellaris_dir / "mod" / "archipelago_multiworld"
         self.log_path = find_game_log(self.stellaris_dir)
         self.running = True
+        self._generation_failed = False
 
         # Connection-liveness signalling between threads:
         # the receiver sets _disconnected on socket loss; the main loop
@@ -431,6 +431,8 @@ class StellarisAPBridge:
                 time.sleep(5)
 
         logger.info("Bridge stopped.")
+        if self._generation_failed:
+            raise SystemExit(1)
 
     # ---- Thread 1: WebSocket receiver ----
     def _receiver_thread(self):
@@ -739,6 +741,7 @@ class StellarisAPBridge:
         problems = verify_mod(self.stellaris_dir)
         if problems:
             logger.error("Generation stopped. Repair the mod and reconnect: %s", "; ".join(problems))
+            self._generation_failed = True
             self.running = False
             return
 
@@ -773,6 +776,7 @@ class StellarisAPBridge:
             logger.info("")
         else:
             logger.error("Failed to generate dynamic tech files! Do not launch with stale files.")
+            self._generation_failed = True
             self.running = False
 
     # ---- Thread 2: Pipe sender ----
@@ -920,7 +924,7 @@ class StellarisAPBridge:
         if mode == "phase2":
             logger.info(f"  -> DLL: direct engine calls active ({summary})")
         elif mode == "phase1":
-            logger.warning(f"  -> DLL: engine patterns did not match this Stellaris build; "
+            logger.warning(f"  -> DLL: direct engine calls unavailable on this build; "
                            f"using the SendInput fallback, which types into the game console "
                            f"({summary}). Keep the game focused and the console closed. "
                            "Input submission does not confirm application.")
@@ -942,6 +946,7 @@ class StellarisAPBridge:
     RE_AP_LINE = re.compile(
         rb"(?<![A-Za-z0-9_])AP_(?:CHECK|GOAL_COMPLETE|ENERGY_DEPOSIT|"
         rb"ENERGY_WITHDRAW|HEARTBEAT|CONNECTED|DEBUG)(?![A-Za-z0-9])")
+    RE_REPORT = re.compile(r"(?<!\w)AP_(?:CONNECTED|HEARTBEAT)\b")
     RE_CHECK = re.compile(r"(?<![A-Za-z0-9_])AP_CHECK\|(\d+)\|(.+)")
     RE_GOAL = re.compile(r"(?<![A-Za-z0-9_])AP_GOAL_COMPLETE")
     RE_DEPOSIT = re.compile(r"(?<![A-Za-z0-9_])AP_ENERGY_DEPOSIT\|(\d+)")
@@ -949,8 +954,10 @@ class StellarisAPBridge:
 
     @staticmethod
     def _file_identity(st):
-        # On Windows st_ctime is the creation time (st_birthtime from 3.12).
-        return (getattr(st, "st_birthtime", st.st_ctime), st.st_ino)
+        # POSIX ctime changes on every append. Windows used it for
+        # creation time before st_birthtime was added in Python 3.12.
+        created = getattr(st, "st_birthtime", st.st_ctime if sys.platform == "win32" else None)
+        return (created, st.st_ino)
 
     def _on_game_log_reset_impl(self):
         """game.log was recreated: Stellaris was restarted."""
@@ -959,7 +966,7 @@ class StellarisAPBridge:
         self._game_active.clear()
 
     def _mark_game_active(self):
-        """The mod wrote something: a save with the mod is loaded."""
+        """The mod reported a connection or heartbeat from a loaded save."""
         if not self._game_active.is_set():
             self._game_active.set()
             self._resync_needed.set()
@@ -972,8 +979,10 @@ class StellarisAPBridge:
         while self.running and not self._session_stop.is_set():
             try:
                 if not self.log_path.exists():
-                    if self._log_pos is None:
-                        self._log_pos = 0
+                    if self._log_ident is not None:
+                        self._on_game_log_reset()
+                        self._log_ident = None
+                    self._log_pos = 0
                     self._session_stop.wait(timeout=1)
                     continue
 
@@ -1012,7 +1021,8 @@ class StellarisAPBridge:
         logger.info("[log] Tailer ended")
 
     def _handle_log_line(self, line: str):
-        self._mark_game_active()
+        if self.RE_REPORT.search(line):
+            self._mark_game_active()
 
         m = self.RE_CHECK.search(line)
         if m:

@@ -243,7 +243,7 @@ class PipeClient:
         return self.send_effect(f"country_event = {{ id = {event_id} }}")
 
     def flush_commands(self) -> int:
-        """Tell the DLL to execute all queued commands now."""
+        """Request a drain. Phase 1 defers to the window timer. No result confirms a game effect."""
         response = self.send_command("FLUSH")
         if response and response.startswith("OK FLUSHED"):
             try: return int(response.split()[-1])
