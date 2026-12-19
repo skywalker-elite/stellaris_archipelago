@@ -326,6 +326,8 @@ def check_tech_blocks(rep: Report, catalog):
         block = text[m.start():i]
         if f"ap_tech_blocked_{key}" not in block:
             rep.error(f"00_aaa_ap_tech_blocks.txt: {key}'s block lacks its own ap_tech_blocked_{key} hook")
+        if "ai_update_type" in names:
+            rep.error(f"{BLOCKS_FILE.name}: {key} uses ai_update_type, rejected by Stellaris 4.6")
         for name in singletons:
             if names.count(name) > 1:
                 rep.error(f"00_aaa_ap_tech_blocks.txt: {key} has {names.count(name)} top-level "
