@@ -64,8 +64,8 @@ The apworld exposes the following player options (all configurable per-slot in y
 
 These instructions target Steam Stellaris 4.6 with Ironman off. Both
 descriptors declare `v4.6.*`. The version label does not guarantee
-compatibility with every game executable. For a source checkout, build
-the DLL first as described below.
+compatibility with every game executable. A clean Git checkout also
+includes a DLL. You can use the same setup steps without a compiler.
 
 1. Install [Python 3](https://www.python.org/downloads/windows/) if you don't have it — tick **"Add python.exe to PATH"** in the installer.
 2. Unzip the player package and double-click **`Stellaris Archipelago.bat`**. A dashboard opens in your browser.
@@ -90,10 +90,13 @@ python setup.py play --server archipelago.gg:12345 --slot YourName
 1. Close Stellaris, the launcher and the bridge. Back up your save,
    `ap_bridge_state_*.json` in the same profile, and any existing
    `version.dll` next to `stellaris.exe`. Keep that profile, seed and slot.
-2. Use a matching player release or build from source with CMake and
-   Visual Studio C++ Build Tools. The checked-in prebuilt DLL predates
-   profile verification. For a checkout, run `python setup.py build-dll`.
-   With Visual Studio 2022 you can also select the generator explicitly.
+2. Use a matching player release or a Git checkout. In a checkout,
+   setup prefers `dll/build/Release/version.dll`, then checks the SHA-256
+   of `dll/prebuilt/version.dll` against the adjacent checksum file.
+   If you have a previous local build, changed native code, or see a
+   checksum error, rebuild with `python setup.py build-dll` using CMake
+   and Visual Studio C++ Build Tools. With Visual Studio 2022 you can
+   also select the generator explicitly.
 
    ```powershell
    cmake -S dll -B dll/build -G "Visual Studio 17 2022" -A x64
@@ -102,9 +105,8 @@ python setup.py play --server archipelago.gg:12345 --slot YourName
 
 3. Run `python setup.py install`. Automatic setup keeps a different
    installed DLL. To replace it after backup, use **Install DLL** or
-   `python setup.py install-dll`. A source install looks in
-   `dll/build/Release`. Run `python setup.py status` to check the mod,
-   launcher settings and DLL.
+   `python setup.py install-dll`. Run `python setup.py status` to check
+   the mod, launcher settings and selected DLL.
 4. Reconnect to the **same** multiworld. Wait for **DYNAMIC TECHS
    GENERATED!** before restarting Stellaris and loading your save. This
    refreshes the local event scripts. No new YAML, world generation or

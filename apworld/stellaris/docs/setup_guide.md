@@ -19,8 +19,9 @@ This installs the Python dependencies, verifies the complete static mod
 under Windows Documents (including redirected Documents), and installs
 the release DLL next to `stellaris.exe`. With the game and launcher
 closed, back up any different installed `version.dll` before replacing
-it explicitly with `python setup.py install-dll`. A source checkout
-requires a fresh `python setup.py build-dll` first.
+it explicitly with `python setup.py install-dll`. A Git checkout uses
+the checked-in DLL after verifying its checksum unless a local Release
+build exists. Rebuild an older local copy with `python setup.py build-dll`.
 
 Check `python setup.py status` or open `python dashboard.py`. For the
 default profile, enable Archipelago Multiworld in your active launcher

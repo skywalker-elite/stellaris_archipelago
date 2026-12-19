@@ -96,6 +96,27 @@ class SetupTest(unittest.TestCase):
         cli.cmd_install_dll()
         self.assertEqual(self.dll.read_bytes(), b"bundled")
 
+    def test_clean_checkout_installs_verified_prebuilt_without_build_tools(self):
+        # CI may already have a local build. Copy only the tracked pair.
+        (cli.DLL_DIR / "src").mkdir()
+        tracked = Path(__file__).resolve().parents[1] / "dll/prebuilt/version.dll"
+        checksum = self.prebuilt.with_suffix(".dll.sha256")
+        self.prebuilt.write_bytes(tracked.read_bytes())
+        checksum.write_bytes(tracked.with_suffix(".dll.sha256").read_bytes())
+        cli.cmd_install()
+        self.assertEqual(self.dll.read_bytes(), tracked.read_bytes())
+        cli.cmd_status()
+        self.assertIn("(prebuilt)", self.output.getvalue())
+        self.assertNotIn("build-dll", self.output.getvalue())
+
+        # An explicit replacement must also refuse an unverified binary.
+        changed = bytearray(tracked.read_bytes())
+        changed[-1] ^= 1
+        self.prebuilt.write_bytes(changed)
+        with self.assertRaises(SystemExit):
+            cli.cmd_install_dll()
+        self.assertEqual(self.dll.read_bytes(), tracked.read_bytes())
+
     def test_source_install_requires_matching_build(self):
         (cli.DLL_DIR / "src").mkdir()
         cli.cmd_install()

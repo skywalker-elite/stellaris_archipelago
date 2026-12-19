@@ -78,14 +78,6 @@ def find_stellaris_game_dir():
     return _find_game_dir(require="exe")
 
 
-def _installable_dll():
-    """Only the player release ships a prebuilt DLL with the PROFILE handshake."""
-    dll, source = find_bridge_dll(SCRIPT_DIR)
-    if source == "prebuilt" and (DLL_DIR / "src").is_dir():
-        return None, None
-    return dll, source
-
-
 # =============================================================================
 # YAML Wizard — option introspection
 # =============================================================================
@@ -502,12 +494,12 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 with open(err, "r", encoding="utf-8", errors="replace") as f:
                     result["ap_errors"] = sum(1 for l in f if "ap_" in l.lower() or "archipelago" in l.lower())
 
-        dll, source = _installable_dll()
+        dll, source = find_bridge_dll(SCRIPT_DIR)
         result["dll_built"] = source == "built"
         result["dll_available"] = dll is not None
         result["source_checkout"] = (DLL_DIR / "src").is_dir()
         if not dll:
-            result["dll_problem"] = ("Build the matching DLL from source first." if result["source_checkout"]
+            result["dll_problem"] = ("Prebuilt DLL missing or checksum verification failed. Build the DLL from source." if result["source_checkout"]
                                      else "The bundled DLL is missing. Re-extract the player release.")
         elif game_dir and (game_dir / "version.dll").is_file():
             try:
@@ -760,10 +752,10 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
     def _install_dll(self, *, automatic=False) -> dict:
         """Copy the bridge DLL next to stellaris.exe (shared by Install DLL
         and Set up everything). Returns a result dict."""
-        dll, source = _installable_dll()
+        dll, source = find_bridge_dll(SCRIPT_DIR)
         if not dll:
             if (DLL_DIR / "src").is_dir():
-                return {"success": False, "error": "Build the matching DLL from source first."}
+                return {"success": False, "error": "Prebuilt DLL missing or checksum verification failed. Build the DLL from source."}
             return {"success": False,
                     "error": "The bundled DLL is missing. Re-extract the player release."}
         # The DLL loads next to stellaris.exe, so require the exe here —
@@ -1599,7 +1591,7 @@ function App() {
               </button>
             </div>
             <div style={{fontSize:12,color:"#6880a0",marginTop:8}}>
-              {status?.source_checkout ? "Use Build DLL before Install DLL. Building requires CMake and Visual Studio C++ Build Tools."
+              {status?.source_checkout ? "Install DLL prefers a local Release build, then the verified prebuilt DLL. Build DLL requires CMake and Visual Studio C++ Build Tools."
                 : "Install DLL uses the binary bundled in the player release."}{" "}
               Test Pipe checks the DLL and game profile. It does not change your save.
             </div>

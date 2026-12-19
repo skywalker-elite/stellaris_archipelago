@@ -140,5 +140,5 @@ The dispatch tests use real Win32 messages with stand-in engine functions.
 The pipe host supplies a disabled, minimized window and a temporary profile.
 Neither exercises the game or proves that a command took effect.
 
-Use a fresh source build for these tests. The checked-in prebuilt DLL
-may predate these changes. Follow the release workflow for distribution.
+Use a fresh source build for these tests. Follow the [prebuilt checks](prebuilt/README.md)
+when updating the DLL for Git checkouts. The release workflow builds its own DLL.

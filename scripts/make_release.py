@@ -11,8 +11,7 @@ Produces, in dist/:
 Used by .github/workflows/release.yml and runnable locally:
     python scripts/make_release.py [--version v0.1.0] [--dll path/to/version.dll]
 
-Defaults to the local Release build. The checked-in prebuilt DLL predates
-the profile handshake and cannot be used to produce a player release.
+Player releases require a fresh build. The checked-in DLL is for clones.
 """
 
 import argparse
@@ -96,7 +95,7 @@ def main():
         sys.exit(f"No DLL at {dll}. Run python setup.py build-dll first.")
     prebuilt = REPO / "dll/prebuilt/version.dll"
     if prebuilt.is_file() and dll.samefile(prebuilt):
-        sys.exit("The checked-in prebuilt DLL lacks the profile handshake. Rebuild from source.")
+        sys.exit("Player releases require a fresh build. Rebuild from source instead of packaging the prebuilt DLL.")
     print(f"Packaging DLL: {dll}")
 
     dist = REPO / "dist"

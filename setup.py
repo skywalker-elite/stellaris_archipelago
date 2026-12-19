@@ -2,8 +2,7 @@
 
 One script to install, build, test, and play.
 
-Quick start (release package includes the matching DLL, source checkouts
-need python setup.py build-dll first):
+Quick start (player packages and clean checkouts include a DLL):
     python setup.py install         Install everything: deps, mod, DLL
     python setup.py play --server HOST:PORT --slot YourName
 
@@ -91,17 +90,14 @@ def _install_dll_step(*, explicit: bool = False) -> bool:
 
     dll, source = find_bridge_dll(PROJECT_DIR)
     if not dll:
-        print("  DLL: no binary found (dll/prebuilt/version.dll missing and none built)")
-        print("       Run: python setup.py build-dll")
+        if (DLL_DIR / "src").is_dir():
+            print("  DLL: prebuilt missing or checksum verification failed. Run python setup.py build-dll.")
+        else:
+            print("  DLL: bundled DLL missing. Re-extract the player release.")
         return False
 
     dest = game_dir / "version.dll"
     try:
-        if source == "prebuilt" and (DLL_DIR / "src").is_dir():
-            print("  Source checkout: run python setup.py build-dll for the matching "
-                  "profile protocol. The checked-in prebuilt DLL predates it.")
-            print("  DLL: leaving the game directory unchanged.")
-            return False
         if dest.exists():
             if dest.read_bytes() == dll.read_bytes():
                 print(f"  DLL: already up to date at {dest}")
@@ -481,12 +477,12 @@ def cmd_status():
     dll_src, source = find_bridge_dll(PROJECT_DIR)
     if dll_src:
         print(f"  DLL source: {dll_src} ({source})")
-        if source == "prebuilt" and (DLL_DIR / "src").is_dir():
-            print("  Source checkout: run python setup.py build-dll for the matching profile protocol.")
-        elif game_dir and dll.is_file() and dll.read_bytes() != dll_src.read_bytes():
+        if game_dir and dll.is_file() and dll.read_bytes() != dll_src.read_bytes():
             print("  Note: installed DLL differs from this build. Check the running DLL before playing.")
+    elif (DLL_DIR / "src").is_dir():
+        print("  DLL source: prebuilt missing or checksum verification failed. Run python setup.py build-dll.")
     else:
-        print(f"  DLL source: none (dll/prebuilt/version.dll missing and none built)")
+        print("  DLL source: none. Re-extract the player release.")
 
     # Python deps
     deps = {"websocket-client": "websocket", "websockets": "websockets", "pywin32": "win32api"}

@@ -140,11 +140,11 @@ The committed `dll/prebuilt/version.dll` is for people installing from
 a git clone; refresh it manually after changing `dll/src/`. Release
 zips always contain a freshly CI-built DLL regardless.
 
-Use the reviewed CI build for that refresh and verify it against the
-DLL checksum in `SHA256SUMS.txt`. The file also records the source commit
-and checksums of both release packages. The installer currently blocks
-the older prebuilt DLL in source checkouts. Test that a clean checkout
-can install the refreshed binary when updating that safeguard.
+Refresh the DLL and its `version.dll.sha256` together in a separate
+commit. Follow the [prebuilt verification steps](dll/prebuilt/README.md)
+and test a clean checkout without a local build. For a release, verify
+the CI build against `SHA256SUMS.txt`, which records the source commit
+and hashes of the DLL and both packages.
 
 ## Reporting Issues
 

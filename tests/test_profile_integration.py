@@ -1,5 +1,6 @@
 """Exercise the dashboard and bridge against a disposable Stellaris profile."""
 
+import hashlib
 import io
 import json
 import os
@@ -149,6 +150,39 @@ class ProfileIntegrationTest(unittest.TestCase):
             handler._api_apply_config("{}")
             self.assertIn("Close", handler._json_response.call_args.args[0]["error"])
         self.assertFalse((self.profile / "ap_tech_config.json").exists())
+
+    def test_dashboard_checkout_verifies_prebuilt_and_prefers_local_build(self):
+        handler = object.__new__(dashboard.DashboardHandler)
+        handler._json_response = Mock()
+        package = self.profile / "package"
+        (package / "dll/src").mkdir(parents=True)
+        candidate = package / "dll/prebuilt/version.dll"
+        candidate.parent.mkdir()
+        candidate.write_bytes(b"current")
+        checksum = candidate.with_suffix(".dll.sha256")
+        checksum.write_text(hashlib.sha256(candidate.read_bytes()).hexdigest() + "\n")
+        installed = self.profile / "version.dll"
+        with (
+            patch.multiple(dashboard, SCRIPT_DIR=package, DLL_DIR=package / "dll"),
+            patch.object(dashboard, "_find_game_dir", return_value=self.profile),
+        ):
+            self.assertTrue(handler._install_dll(automatic=True)["success"])
+            self.assertEqual(installed.read_bytes(), candidate.read_bytes())
+            handler._api_status()
+            self.assertTrue(handler._json_response.call_args.args[0]["dll_installed"])
+            built = package / "dll/build/Release/version.dll"
+            built.parent.mkdir(parents=True)
+            built.write_bytes(b"local")
+            self.assertEqual(handler._install_dll()["source"], "built")
+            self.assertEqual(installed.read_bytes(), b"local")
+            built.unlink()
+            for bad in (b"", b"\xff", b"0" * 64):
+                with self.subTest(checksum=bad):
+                    checksum.write_bytes(bad)
+                    self.assertFalse(handler._install_dll()["success"])
+                    handler._api_status()
+                    self.assertFalse(handler._json_response.call_args.args[0]["dll_available"])
+                    self.assertEqual(installed.read_bytes(), b"local")
 
     def test_source_checkout_rejects_legacy_prebuilt_even_if_installed(self):
         handler = object.__new__(dashboard.DashboardHandler)

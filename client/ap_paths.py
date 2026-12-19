@@ -13,6 +13,7 @@ Overrides for unusual setups:
     STELLARIS_GAME_DIR  — full path to the game install directory
 """
 
+import hashlib
 import logging
 import os
 import sys
@@ -237,16 +238,24 @@ def find_stellaris_game_dir(require: str = "any") -> Optional[Path]:
 
 
 def find_bridge_dll(repo_root: Path):
-    """Locate the version.dll to install: a fresh local build if the
-    player compiled one, else the prebuilt binary shipped in the repo.
+    """Prefer a local Release build, then a usable bundled DLL.
 
-    Returns (path, source) where source is "built" or "prebuilt",
-    or (None, None) if neither exists.
+    Return (path, "built" or "prebuilt"), or (None, None) if unavailable.
     """
     built = repo_root / "dll" / "build" / "Release" / "version.dll"
     prebuilt = repo_root / "dll" / "prebuilt" / "version.dll"
-    if built.exists():
+    if built.is_file():
         return built, "built"
-    if prebuilt.exists():
-        return prebuilt, "prebuilt"
-    return None, None
+    if not prebuilt.is_file():
+        return None, None
+
+    # Player ZIPs contain their own CI build. Only a source checkout
+    # ships the checksum for the DLL committed alongside the sources.
+    if (repo_root / "dll" / "src").is_dir():
+        try:
+            expected = prebuilt.with_suffix(".dll.sha256").read_text(encoding="ascii").strip()
+            if hashlib.sha256(prebuilt.read_bytes()).hexdigest() != expected.lower():
+                return None, None
+        except (OSError, UnicodeError):
+            return None, None
+    return prebuilt, "prebuilt"
