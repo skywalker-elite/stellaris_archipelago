@@ -33,25 +33,26 @@ Three internal Stellaris functions are located by AOB pattern scanning:
    function the game's TweakerGUI debug panel uses)
 3. **StringDestruct** — frees the engine string
 
-Phase 2 is enabled only if all of the following hold, otherwise the DLL
-falls back to Phase 1 and says why in the log:
+The DLL automatically selects Phase 2 when each function pattern matches
+exactly once in the executable PE sections and both string probes pass.
+Otherwise it selects Phase 1 and logs the reason.
 
-- each pattern matches **exactly once**, scanning only the executable
-  PE sections of stellaris.exe (`scanner.h`). An ambiguous pattern after
-  a game update is treated as "not found" — calling the wrong function
-  with an engine string is a guaranteed crash;
-- a **round-trip self-test** of StringConstruct/StringDestruct on a short
-  (inline) and a long (heap) string reproduces the expected object
-  layout (MSVC std::string at +0x10: data, size at +0x20, capacity at
-  +0x28).
+The constructor must return the supplied object. The probes check the
+data at +0x10, size at +0x20, capacity at +0x28 and NUL terminator. A
+short string must have inline capacity 15. A long string must point
+outside the object and must not alias the input. The DLL skips the
+destructor if the probe detects an invalid object.
 
 The same window thread runs both the self-test and command batches.
 A 200 ms timer drains pending commands. FLUSH uses SendMessageTimeout
 with a 5 s limit. A timeout cannot tell whether a call already started.
 The timer can still drain work left in the queue. An active batch runs
-once, even if engine code pumps nested messages. The DLL logs exceptions,
-counts only calls that returned successfully, and stops dispatch on
-window destruction. It never puts an ambiguous batch back on the queue.
+once, even if engine code pumps nested messages. As in upstream, a caught
+exception increments `failed` and the DLL continues with the next command
+without retrying the fault or switching to keyboard input. FLUSH counts
+attempted commands, including caught faults. Only successful calls increment
+`executed`. Window destruction stops dispatch. A fault can leave game state
+uncertain, so inspect the result before resending anything.
 
 ### Phase 1 — SendInput Fallback
 

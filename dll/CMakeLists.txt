@@ -62,6 +62,10 @@ if(BUILD_TESTING)
     target_link_libraries(dispatch_test PRIVATE user32 shell32 ole32)
     add_test(NAME phase2_dispatch COMMAND dispatch_test "-userdir=$<TARGET_FILE_DIR:dispatch_test>")
     add_test(NAME phase2_fallback COMMAND dispatch_test "-userdir=$<TARGET_FILE_DIR:dispatch_test>" bad-layout)
+    foreach(scenario IN ITEMS bad-inline bad-return borrowed-heap bad-terminator engine-fault)
+        add_test(NAME phase2_${scenario} COMMAND dispatch_test "-userdir=$<TARGET_FILE_DIR:dispatch_test>" ${scenario})
+        set_tests_properties(phase2_${scenario} PROPERTIES TIMEOUT 15)
+    endforeach()
 
     set_tests_properties(phase2_dispatch phase2_fallback PROPERTIES TIMEOUT 15)
 

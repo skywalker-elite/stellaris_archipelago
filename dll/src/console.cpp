@@ -189,16 +189,27 @@ static uintptr_t locate(HMODULE exe, const char* name, const char* pattern) {
 static bool selftest_string_fns_seh(const char* text, size_t len) {
     EngineString buf = {};
     __try {
-        g_engine.construct(&buf, text);
-        uint64_t size = *(const uint64_t*)(buf.data + ES_SIZE);
-        uint64_t capacity = *(const uint64_t*)(buf.data + ES_CAPACITY);
-        const char* data = capacity > ES_SSO_CAPACITY
-            ? *(const char* const*)(buf.data + ES_DATA)
-            : (const char*)(buf.data + ES_DATA);
-        bool ok = size == len && capacity >= len && data != nullptr
-                  && memcmp(data, text, len) == 0 && data[len] == 0;
+        // A mismatched constructor may leave an invalid pointer in the
+        // object. Never hand it to the destructor, even if that leaks a probe.
+        if (g_engine.construct(&buf, text) != &buf) return false;
+        uint64_t size, capacity;
+        memcpy(&size, buf.data + ES_SIZE, sizeof(size));
+        memcpy(&capacity, buf.data + ES_CAPACITY, sizeof(capacity));
+        if (size != len || capacity < len) return false;
+        const char* data = reinterpret_cast<const char*>(buf.data + ES_DATA);
+        if (len <= ES_SSO_CAPACITY) {
+            if (capacity != ES_SSO_CAPACITY) return false;
+        } else {
+            memcpy(&data, buf.data + ES_DATA, sizeof(data));
+            // A long string must have storage distinct from the input and
+            // outside the inline buffer. Either alias would be unsafe to free.
+            if (!data || data == text ||
+                reinterpret_cast<uintptr_t>(data) - reinterpret_cast<uintptr_t>(&buf) < sizeof(buf))
+                return false;
+        }
+        if (memcmp(data, text, len) != 0 || data[len] != 0) return false;
         g_engine.destruct(&buf);
-        return ok;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -270,9 +281,9 @@ static int phase2_execute_batch(const std::vector<std::string>& commands) {
     ap_log("Console: Phase 2 — executed %d/%zu command(s) directly%s",
            succeeded, commands.size(),
            crashed ? " (some commands triggered exceptions, see above)" : "");
-    // Report only successful calls. A caught engine exception must never
-    // trigger automatic replay of this batch.
-    return succeeded;
+    // As upstream, FLUSH reports commands consumed, including faults.
+    // Never requeue a fault or count commands skipped during shutdown.
+    return succeeded + crashed;
 }
 
 // =========================================================================
