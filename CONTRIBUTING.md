@@ -136,10 +136,15 @@ git push origin v0.2.0
 GitHub release. You can dry-run the packaging locally with
 `python scripts/make_release.py --version vX.Y.Z`.
 
-The checked-in `dll/prebuilt/version.dll` can lag behind source changes.
-Keep binary refreshes separate from source fixes. Release zips use a
-fresh CI build. The release workflow includes the source commit and
-checksums of the DLL and both packages in `SHA256SUMS.txt`.
+The committed `dll/prebuilt/version.dll` is for people installing from
+a git clone; refresh it manually after changing `dll/src/`. Release
+zips always contain a freshly CI-built DLL regardless.
+
+Use the reviewed CI build for that refresh and verify it against the
+DLL checksum in `SHA256SUMS.txt`. The file also records the source commit
+and checksums of both release packages. The installer currently blocks
+the older prebuilt DLL in source checkouts. Test that a clean checkout
+can install the refreshed binary when updating that safeguard.
 
 ## Reporting Issues
 

@@ -69,8 +69,8 @@ the DLL first as described below.
 
 1. Install [Python 3](https://www.python.org/downloads/windows/) if you don't have it — tick **"Add python.exe to PATH"** in the installer.
 2. Unzip the player package and double-click **`Stellaris Archipelago.bat`**. A dashboard opens in your browser.
-3. On the **Setup** tab click **Set up everything**. It installs the Python packages, the mod, and the bridge DLL (prebuilt, no compiler needed), adds the `-logall` launch option in Steam, and enables the mod in your Paradox launcher playset. The two Steam/launcher steps need those programs closed; if one is open the checklist tells you, with the manual steps as a fallback.
-4. **Tech Config** (optional) → **YAML Wizard** → download your YAML and send it to the host together with `stellaris.apworld`.
+3. On the **Setup** tab click **Set up everything**. It installs the Python packages, the mod, and the bridge DLL (prebuilt, no compiler needed), adds the `-logall` launch option in Steam, and enables the mod in your Paradox launcher playset. The two Steam/launcher steps need those programs closed; if one is open the checklist tells you, with the manual steps as a fallback. If setup asks you to restart the dashboard after installing Python packages, close it and reopen the batch file before starting the bridge.
+4. Choose any randomized techs in **Tech Config** and download your YAML from the **YAML Wizard**. Send the YAML to the host. The host also needs the separate `stellaris.apworld` download from the same release. It is outside the player ZIP.
 5. When the host's multiworld is up: **Bridge** tab → server, slot, password → **Start Bridge**. Wait for *DYNAMIC TECHS GENERATED*, click **Launch Stellaris**, press Play in the launcher, start a new non-ironman game (or load your save) and accept the Archipelago popup.
 
 The dashboard remembers your connection settings, shows whether the bridge is connected and in-game, and keeps running the bridge while you play.
@@ -179,10 +179,12 @@ It uses Python's stdlib `http.server`; the page itself loads React from a CDN, s
 python setup.py mock
 
 # In one terminal: mock AP server
-cd client && python mock_ap_server.py
+cd client
+python mock_ap_server.py
 
 # In another terminal: bridge
-cd client && python ap_bridge.py --server localhost:38281 --slot Stellaris
+cd client
+python ap_bridge.py --server localhost:38281 --slot Stellaris
 
 # In the mock server, send items:
 #   ship / weapons / cache / trap / status
@@ -315,6 +317,8 @@ Shared energy pool across all connected games. The exchange rate is the `energy_
 Use the EnergyLink edicts in-game to deposit or withdraw energy credits; they only appear when the slot has EnergyLink enabled. The bridge handles the AP protocol (`Set`/`Get` data storage). Withdrawals are clamped to what the pool actually holds.
 
 ## Tests
+
+Run the following checks from a source checkout. The player ZIP omits the developer scripts and client tests.
 
 The apworld ships with a unit test suite that runs under Archipelago's standard test harness. After dropping `apworld/stellaris/` into your `Archipelago/worlds/` checkout:
 
