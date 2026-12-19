@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import json
 import os
 import sys
 import unittest
@@ -9,6 +10,7 @@ from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 spec = importlib.util.spec_from_file_location("setup_cli", Path(__file__).resolve().parents[1] / "setup.py")
 cli = importlib.util.module_from_spec(spec)
@@ -112,6 +114,16 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(self.dll.read_bytes(), b"local build")
         cli.cmd_install_dll()
         self.assertEqual(self.dll.read_bytes(), b"another build")
+
+    def test_release_apworld_container_manifest(self):
+        from scripts.make_release import make_apworld
+
+        with ZipFile(make_apworld(self.prebuilt.parent)) as archive:
+            manifest = json.loads(archive.read("stellaris/archipelago.json"))
+        self.assertEqual(manifest["game"], "Stellaris")
+        # Match Archipelago's APWorldContainer format, independently of world_version.
+        self.assertEqual(manifest["compatible_version"], 7)
+        self.assertEqual(manifest["version"], 7)
 
     def test_release_packaging_requires_a_build(self):
         from scripts import make_release
