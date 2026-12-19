@@ -469,13 +469,15 @@ def launch_stellaris(user_dir: Path) -> Dict:
 
 def missing_python_deps() -> List[str]:
     missing = []
+    # The bridge can use either library. Start Mock Server always needs websockets.
     try:
-        import websocket  # noqa: F401
+        import websockets  # noqa: F401
     except ImportError:
         try:
-            import websockets  # noqa: F401
+            import websocket  # noqa: F401
         except ImportError:
             missing.append("websocket-client")
+        missing.append("websockets")
     if sys.platform == "win32":
         try:
             import win32file  # noqa: F401

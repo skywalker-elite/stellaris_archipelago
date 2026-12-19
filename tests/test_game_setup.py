@@ -207,3 +207,18 @@ class GameSetupTest(unittest.TestCase):
             self.assertTrue(setup.launcher_status(self.profile)["enabled"])
             self.assertEqual(con.execute("SELECT * FROM playsets_mods WHERE playsetId != 1").fetchall(),
                              [(2, "other", 1, 0)])
+
+
+class PythonDependencyTest(unittest.TestCase):
+    def test_bridge_fallback_and_mock_server_requirements(self):
+        installed = object()
+        for client, server, expected in (
+            (None, None, ["websocket-client", "websockets"]),
+            (installed, None, ["websockets"]),
+            (None, installed, []),
+            (installed, installed, []),
+        ):
+            with self.subTest(client=bool(client), server=bool(server)):
+                modules = {"websocket": client, "websockets": server, "win32file": installed}
+                with patch.dict(sys.modules, modules):
+                    self.assertEqual(setup.missing_python_deps(), expected)

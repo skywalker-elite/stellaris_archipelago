@@ -65,26 +65,7 @@ def find_stellaris_game_dir() -> Path:
 def _ensure_python_deps() -> bool:
     """Install missing Python dependencies via pip. Returns True if all
     dependencies are present afterwards."""
-    missing = []
-    try:
-        import websocket  # noqa: F401
-    except ImportError:
-        try:
-            import websockets  # noqa: F401
-        except ImportError:
-            missing.append("websocket-client")
-    if sys.platform == "win32":
-        try:
-            import win32file  # noqa: F401
-        except ImportError:
-            missing.append("pywin32")
-    # Only the local mock server needs this one; it's tiny, so install it
-    # up front rather than failing the first time someone clicks Start Mock.
-    try:
-        import websockets  # noqa: F401
-    except ImportError:
-        missing.append("websockets")
-
+    missing = game_setup.missing_python_deps()
     if not missing:
         print("  Python deps: all installed")
         return True
