@@ -121,6 +121,11 @@ Paradox launcher. Enable Archipelago in the playset you actually use,
 keep `-logall` in Steam and press Play. Remove conflicting `-userdir`
 options or use a dedicated profile.
 
+On a shared PC, setup changes only the active Steam account's launch
+options. If Steam is closed and several accounts are present with no
+active account, set `-logall` manually in your account's Stellaris
+properties. Open Steam with that account to check the setting again.
+
 To use a specific profile, set these in PowerShell **before** starting
 the dashboard or CLI. Select absolute, existing directories. The user
 directory contains `mod` and `logs`. The game directory contains

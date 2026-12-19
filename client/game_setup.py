@@ -46,6 +46,10 @@ MANUAL_LAUNCH_OPTION_STEPS = (
     "In Steam: Library > right-click Stellaris > Properties > General > "
     "Launch Options: type -logall"
 )
+_MULTIPLE_ACCOUNTS = (
+    "Multiple Steam accounts found and no active account. "
+    "Open Steam with the intended account and set -logall manually."
+)
 MANUAL_ENABLE_MOD_STEPS = (
     "In the Paradox launcher: Playsets > tick 'Archipelago Multiworld' in "
     "your active playset"
@@ -110,21 +114,15 @@ def _active_steam_user() -> Optional[str]:
 
 
 def steam_localconfig_paths() -> List[Path]:
-    """localconfig.vdf for the active Steam user first, then any others."""
+    """Return only the active account's config, or all candidates if Steam is closed."""
     root = _steam_root()
     if not root:
         return []
-    userdata = root / "userdata"
-    if not userdata.exists():
-        return []
-    found = []
     active = _active_steam_user()
-    for d in sorted(userdata.iterdir()):
-        cfg = d / "config" / "localconfig.vdf"
-        if cfg.exists():
-            found.append(cfg)
-    found.sort(key=lambda p: 0 if active and p.parent.parent.name == active else 1)
-    return found
+    return [
+        cfg for cfg in (root / "userdata").glob("*/config/localconfig.vdf")
+        if (not active or cfg.parent.parent.name == active) and cfg.is_file()
+    ]
 
 
 def _find_app_block(text: str, app_id: str):
@@ -165,9 +163,13 @@ def launch_options_status() -> Dict:
         "steam_running": steam_running(),
         "configured": None,      # True / False / None (unknown)
         "options": "",
-        "path": str(paths[0]) if paths else None,
+        "path": str(paths[0]) if len(paths) == 1 else None,
         "manual": MANUAL_LAUNCH_OPTION_STEPS,
     }
+    if len(paths) > 1:
+        result["account_unknown"] = True
+        result["error"] = _MULTIPLE_ACCOUNTS
+        return result
     if not paths:
         return result
     try:
@@ -214,53 +216,50 @@ def set_launch_option(path: Optional[Path] = None) -> Dict:
     if not paths:
         return {"success": False, "error": "Steam userdata not found", "manual": MANUAL_LAUNCH_OPTION_STEPS}
 
-    changed = []
-    for cfg in paths:
-        try:
-            raw = cfg.read_bytes()
-            text = raw.decode("utf-8", errors="surrogateescape")
-            span = _find_app_block(text, STELLARIS_APP_ID)
-            if not span:
-                continue
-            start, end = span
-            block = text[start:end]
-            m = _launch_options_match(block)
-            if m and ('"' in m.group(1) or _USERDIR_ARG.search(m.group(1))):
-                return {"success": False,
-                        "error": "Custom or ambiguous Steam launch options. Check -userdir "
-                                 "and add -logall manually without changing existing arguments.",
-                        "manual": MANUAL_LAUNCH_OPTION_STEPS}
-            if m:
-                opts = m.group(1)
-                if REQUIRED_LAUNCH_OPTION in opts.split():
-                    changed.append(str(cfg))
-                    continue
-                addition = (" " if opts else "") + REQUIRED_LAUNCH_OPTION
-                new_block = block[:m.end(1)] + addition + block[m.end(1):]
-            else:
-                # Insert right after the opening brace, copying the
-                # indentation Steam uses for the sibling keys.
-                brace = block.index("{")
-                nl = block.find("\n", brace)
-                sibling = re.match(r"[ \t]*", block[nl + 1:]).group(0) if nl >= 0 else "\t"
-                insertion = f'\n{sibling}"LaunchOptions"\t\t"{REQUIRED_LAUNCH_OPTION}"'
-                new_block = block[:brace + 1] + insertion + block[brace + 1:]
-            backup = _backup(cfg)
-            new_text = text[:start] + new_block + text[end:]
-            cfg.write_bytes(new_text.encode("utf-8", errors="surrogateescape"))
-            changed.append(str(cfg))
-        except Exception as e:
-            return {"success": False, "error": f"{cfg}: {e}", "manual": MANUAL_LAUNCH_OPTION_STEPS}
+    if len(paths) > 1:
+        return {"success": False, "error": _MULTIPLE_ACCOUNTS, "manual": MANUAL_LAUNCH_OPTION_STEPS}
 
-    if not changed:
-        return {
-            "success": False,
-            "error": "Stellaris has never been started from Steam on this account, "
-                     "so Steam has no settings block for it yet. Start the game "
-                     "once from Steam, close everything, then try again.",
-            "manual": MANUAL_LAUNCH_OPTION_STEPS,
-        }
-    return {"success": True, "files": changed}
+    cfg = paths[0]
+    try:
+        raw = cfg.read_bytes()
+        text = raw.decode("utf-8", errors="surrogateescape")
+        span = _find_app_block(text, STELLARIS_APP_ID)
+        if not span:
+            return {
+                "success": False,
+                "error": "Stellaris has never been started from Steam on this account, "
+                         "so Steam has no settings block for it yet. Start the game "
+                         "once from Steam, close everything, then try again.",
+                "manual": MANUAL_LAUNCH_OPTION_STEPS,
+            }
+        start, end = span
+        block = text[start:end]
+        m = _launch_options_match(block)
+        if m and ('"' in m.group(1) or _USERDIR_ARG.search(m.group(1))):
+            return {"success": False,
+                    "error": "Custom or ambiguous Steam launch options. Check -userdir "
+                             "and add -logall manually without changing existing arguments.",
+                    "manual": MANUAL_LAUNCH_OPTION_STEPS}
+        if m:
+            opts = m.group(1)
+            if REQUIRED_LAUNCH_OPTION in opts.split():
+                return {"success": True, "files": [str(cfg)]}
+            addition = (" " if opts else "") + REQUIRED_LAUNCH_OPTION
+            new_block = block[:m.end(1)] + addition + block[m.end(1):]
+        else:
+            # Insert right after the opening brace, copying the
+            # indentation Steam uses for the sibling keys.
+            brace = block.index("{")
+            nl = block.find("\n", brace)
+            sibling = re.match(r"[ \t]*", block[nl + 1:]).group(0) if nl >= 0 else "\t"
+            insertion = f'\n{sibling}"LaunchOptions"\t\t"{REQUIRED_LAUNCH_OPTION}"'
+            new_block = block[:brace + 1] + insertion + block[brace + 1:]
+        _backup(cfg)
+        new_text = text[:start] + new_block + text[end:]
+        cfg.write_bytes(new_text.encode("utf-8", errors="surrogateescape"))
+        return {"success": True, "files": [str(cfg)]}
+    except Exception as e:
+        return {"success": False, "error": f"{cfg}: {e}", "manual": MANUAL_LAUNCH_OPTION_STEPS}
 
 
 # ---------------------------------------------------------------------------
@@ -454,7 +453,9 @@ def launch_stellaris(user_dir: Path) -> Dict:
             )
         else:
             options = launch_options_status()
-            if options.get("error"):
+            # A closed Steam client can choose an account on startup. Only
+            # errors reading the selected account's options block launch.
+            if options.get("error") and not options.get("account_unknown"):
                 raise ValueError(options["error"])
             os.startfile(f"steam://run/{STELLARIS_APP_ID}")
         return {"success": True, "direct": direct}

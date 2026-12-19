@@ -14,6 +14,69 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "client"))
 import game_setup as setup
 
 
+class SteamAccountTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for name, value in (("_steam_root", self.root), ("_active_steam_user", "2"),
+                            ("is_running", False)):
+            mock = patch.object(setup, name, return_value=value)
+            self.addCleanup(mock.stop)
+            mock.start()
+        windows = patch.object(setup, "sys", platform="win32")
+        self.addCleanup(windows.stop)
+        windows.start()
+
+    def config(self, account, options="-debug", app="281990"):
+        cfg = self.root / "userdata" / account / "config" / "localconfig.vdf"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(f'"apps" {{ "{app}" {{ "LaunchOptions" "{options}" }} }}', encoding="utf-8")
+        return cfg
+
+    def test_only_active_account_is_updated(self):
+        active = self.config("2")
+        other = self.config("1")
+        conflict = self.config("3", "-userdir=C:/Other")
+        saved = {p: p.read_bytes() for p in (other, conflict)}
+        before = active.read_bytes()
+        self.assertEqual(setup.launch_options_status()["path"], str(active))
+        for _ in range(2):
+            self.assertEqual(setup.set_launch_option(), {"success": True, "files": [str(active)]})
+            self.assertTrue(setup.launch_options_status()["configured"])
+        self.assertEqual(active.read_bytes(), before.replace(b"-debug", b"-debug -logall"))
+        self.assertEqual(saved, {p: p.read_bytes() for p in saved})
+        self.assertEqual([p.read_bytes() for p in self.root.rglob("*.ap-backup-*")], [before])
+
+    def test_missing_account_or_app_never_falls_back_to_someone_else(self):
+        self.config("1", "-logall")
+        self.assertIsNone(setup.launch_options_status()["configured"])
+        self.assertFalse(setup.set_launch_option()["success"])
+        self.config("2", app="123")
+        self.assertFalse(setup.launch_options_status()["configured"])
+        self.assertFalse(setup.set_launch_option()["success"])
+        self.assertEqual(list(self.root.rglob("*.ap-backup-*")), [])
+
+    def test_closed_steam_needs_an_unambiguous_account(self):
+        setup._active_steam_user.return_value = None
+        first = self.config("1", "-logall")
+        self.assertTrue(setup.launch_options_status()["configured"])
+        second = self.config("2")
+        before = second.read_bytes()
+        status = setup.launch_options_status()
+        self.assertIsNone(status["path"])
+        self.assertIsNone(status["configured"])
+        self.assertIn("Multiple Steam accounts", status["error"])
+        result = setup.set_launch_option()
+        self.assertFalse(result["success"])
+        self.assertIn("-logall", result["manual"])
+        self.assertEqual(second.read_bytes(), before)
+        self.assertEqual(list(self.root.rglob("*.ap-backup-*")), [])
+        first.unlink()
+        self.assertTrue(setup.set_launch_option()["success"])
+        self.assertTrue(setup.launch_options_status()["configured"])
+
+
 class GameSetupTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -91,6 +154,13 @@ class GameSetupTest(unittest.TestCase):
             self.assertIn("Close Stellaris", setup.launch_stellaris(self.profile)["error"])
         self.direct.assert_not_called()
         self.steam.assert_not_called()
+
+    def test_steam_can_choose_account_on_launch(self):
+        self.mode.return_value = False
+        self.paths.return_value = [self.profile / "a", self.profile / "b"]
+        self.assertTrue(setup.launch_stellaris(self.profile)["success"])
+        self.steam.assert_called_once_with("steam://run/281990")
+        self.direct.assert_not_called()
 
     def test_steam_profile_conflict_blocks_edit_and_launch(self):
         self.mode.return_value = False
