@@ -26,7 +26,8 @@ engine calls or advances a nonblocking keyboard sequence.
 
 ### Phase 2 — Direct Engine Call (preferred)
 
-Three internal Stellaris functions are located by AOB pattern scanning:
+The DLL uses byte patterns in `engine_patterns.h` to locate three
+internal Stellaris functions.
 
 1. **StringConstruct** — builds the engine's internal string from a C string
 2. **ExecuteCommand** — parses and dispatches a console command (same
@@ -107,12 +108,20 @@ rotated to `.old` above 2 MB.
 
 ## AOB Patterns
 
-A missing or ambiguous match disables Phase 2 before dispatch. For
-example, on a 4.6.2 (9281) executable the existing constructor pattern
-had zero matches and the destructor had three. Recompiling cannot fix
-that. Require independent evidence for the functions, calling convention
-and layout on a specific build before changing patterns. Never skip the
-uniqueness checks or either string test.
+The executor pattern is unchanged. The original constructor and destructor
+patterns take priority. Only a missing original constructor selects the
+4.6.2 pair. An ambiguous match in the selected set, or a missing member
+of that set, selects Phase 1. No executable digest or version setting is
+required.
+
+On Windows x64 Steam build 27144646 the original constructor had no
+match and the original destructor had three. The replacement pair was
+identified by following the same stack object through construction,
+execution and destruction in the game's own debug panel. The destructor
+pattern retains the relative call displacement because masking it also
+matches a second function. A future build may require a new pattern.
+Verify the targets, calling convention and string ownership independently
+before changing patterns. Never accept the first of multiple matches.
 
 ## Build and test
 

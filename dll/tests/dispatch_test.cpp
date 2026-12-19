@@ -2,6 +2,8 @@
 // instrumented engine callbacks. Never call Stellaris or inject input.
 #include "bridge.h"
 #include "console.h"
+#include "engine_patterns.h"
+#include "scanner.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +18,66 @@ static int constructed, destructed;
 static std::string scenario;
 static std::vector<char> heap;
 static std::vector<std::string> executed;
+
+// Assemble a data-only PE fixture. Never invoke the returned addresses.
+static void check_patterns() {
+    using namespace engine_patterns;
+    alignas(IMAGE_NT_HEADERS) unsigned char image[2048]{};
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(image);
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 128;
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(image + dos->e_lfanew);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+    nt->FileHeader.NumberOfSections = 1;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(nt->OptionalHeader);
+    auto code = IMAGE_FIRST_SECTION(nt);
+    code->Characteristics = IMAGE_SCN_MEM_EXECUTE;
+    code->VirtualAddress = 1024;
+    code->Misc.VirtualSize = 1024;
+    auto base = image + code->VirtualAddress;
+    auto resolve = [&] { return locate_engine(reinterpret_cast<HMODULE>(image)); };
+    auto put = [&](size_t offset, const char* pattern) {
+        auto bytes = parse_pattern(pattern).bytes;
+        if (bytes.size() > 128 || offset + bytes.size() > code->Misc.VirtualSize) {
+            CHECK(false);
+            return;
+        }
+        std::memcpy(base + offset, bytes.data(), bytes.size());
+    };
+    auto check_targets = [&] {
+        auto f = resolve();
+        CHECK(reinterpret_cast<uintptr_t>(f.execute) == reinterpret_cast<uintptr_t>(base));
+        CHECK(reinterpret_cast<uintptr_t>(f.construct) == reinterpret_cast<uintptr_t>(base + 128));
+        CHECK(reinterpret_cast<uintptr_t>(f.destruct) == reinterpret_cast<uintptr_t>(base + 256));
+    };
+
+    put(0, PAT_EXECUTE_COMMAND);
+    put(128, PAT_STRING_CONSTRUCT);
+    put(256, PAT_STRING_DESTRUCT);
+    check_targets();
+    put(384, PAT_STRING_DESTRUCT);
+    CHECK(!resolve().complete());
+    std::memset(base + 384, 0, 128);
+    std::memset(base + 128, 0, 128);
+    put(128, PAT_STRING_CONSTRUCT_462);
+    CHECK(!resolve().complete()); // no mixing old and new helpers
+    put(256, PAT_STRING_DESTRUCT_462);
+    put(384, PAT_STRING_DESTRUCT); // broad original pattern has multiple hits
+    put(512, PAT_STRING_DESTRUCT_462);
+    CHECK(!resolve().complete()); // two identical destructors
+    // The two helpers differ only in the displacement after the call opcode.
+    CHECK(base[512 + 25] == 0xE8);
+    base[512 + 26] ^= 1;
+    check_targets();
+    put(640, PAT_STRING_CONSTRUCT_462);
+    CHECK(!resolve().complete());
+    put(640, PAT_STRING_CONSTRUCT);
+    put(768, PAT_STRING_CONSTRUCT);
+    CHECK(!resolve().complete()); // ambiguous original constructor
+    std::memset(base + 640, 0, 256);
+    put(896, PAT_EXECUTE_COMMAND);
+    CHECK(!resolve().complete());
+}
 
 // Emulate only the string fields the DLL's short/long round-trip checks read.
 static void* __fastcall construct(void* buffer, const char* text) {
@@ -74,6 +136,10 @@ static bool pump_until(Predicate done, bool sentOnly = false) {
 int main(int argc, char** argv) {
     owner = GetCurrentThreadId();
     if (argc > 2) scenario = argv[2];
+    if (scenario == "patterns") {
+        check_patterns();
+        return failures ? 1 : 0;
+    }
     window = CreateWindowExW(0, L"STATIC", L"Stellaris dispatch test", 0, 0, 0, 0, 0,
                              HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!window || !console_init({construct, execute, destruct})) return 1;

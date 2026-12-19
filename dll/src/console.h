@@ -14,7 +14,7 @@ struct EngineFunctions {
     bool complete() const { return construct && execute && destruct; }
 };
 
-EngineFunctions locate_engine();
+EngineFunctions locate_engine(HMODULE exe);
 bool console_init(EngineFunctions engine);
 bool console_activate(HWND window);
 bool console_queue_commands(const std::vector<std::string>& commands);

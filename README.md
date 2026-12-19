@@ -274,8 +274,9 @@ Stellaris Game <-> DLL (version.dll proxy) <-> Named Pipe <-> ap_bridge.py <-> A
 
 - **Phase 2** calls the engine on the game window thread only after all
   three function patterns match uniquely and both string tests pass.
-  A tested 4.6.2 executable had missing and ambiguous matches. Expect
-  Phase 1 on that build.
+  Detection is automatic. The source DLL includes the original patterns
+  and a paired update for the Windows 4.6.2 string helpers. Check for
+  `mode=phase2 ready=1` before relying on background delivery.
 - **Phase 1** writes `ap_bridge_commands.txt` in the active profile.
   A window timer sends `run ap_bridge_commands.txt` in steps so the
   game can process input between them. See [DLL architecture](https://github.com/TheLightmare/stellaris_archipelago/blob/master/dll/ARCHITECTURE.md).

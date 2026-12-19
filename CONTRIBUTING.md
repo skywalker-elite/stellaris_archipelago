@@ -96,9 +96,13 @@ in the game independently of pipe replies and counters.
    in the fresh game log. Use a new marker for each run. If input is interrupted mid-sequence,
    verify delivery stops without automatic replay. Inspect the result before
    restarting.
-7. On a build where Phase 2 passes the signature and layout checks, repeat
-   the grants and verify direct execution without keyboard input. Never
-   force a pattern match.
+7. Confirm Phase 2 is selected automatically when all three patterns are
+   unique and both string probes pass. Check `mode=phase2 ready=1` and
+   repeat the grants while minimized. Verify resource changes, an unchanged
+   `submitted` count and no command file. After a fresh heartbeat, flush a
+   unique log marker, then send three more in a batch without flushing or
+   disconnecting. Verify each appears once in order. Missing or ambiguous
+   targets should select Phase 1. Never force a match.
 8. Close all processes. In a copy of the test profile, verify a missing
    static `common/` file fails verification and repair preserves generated
    files. Restore the original DLL setup.

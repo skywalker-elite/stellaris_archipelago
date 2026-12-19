@@ -133,7 +133,7 @@ static HWND wait_for_game_window() {
 static DWORD deferred_init_body() {
     Sleep(3000);
     ap_log("Deferred init: starting...");
-    if (!console_init(locate_engine())) {
+    if (!console_init(locate_engine(GetModuleHandleW(nullptr)))) {
         ap_log("Deferred init: console_init failed");
         bridge_start(); // Keep status available for diagnostics.
         return 1;

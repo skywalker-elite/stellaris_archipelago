@@ -19,6 +19,7 @@
 #include "bridge.h"
 #include "logging.h"
 #include "scanner.h"
+#include "engine_patterns.h"
 #include <windows.h>
 #include "phase1.h"
 #include "user_dir.h"
@@ -53,46 +54,6 @@ static std::atomic<Mode> g_mode{Mode::Off};
 // Counters for STATUS.
 static std::atomic<long> g_executed{0};
 static std::atomic<long> g_failed{0};
-
-// AOB Patterns — derived from Stellaris binary analysis via Ghidra.
-// Wildcards (??) cover bytes that may change between game versions:
-// RIP-relative offsets, stack frame sizes, and local variable offsets.
-
-// FUN_1415d2860 — ExecuteCommand (debug panel command executor)
-// Loads the console singleton internally, logs the command, then dispatches it.
-static const char* PAT_EXECUTE_COMMAND =
-    "48 89 5C 24 08 "   // MOV [RSP+8], RBX
-    "48 89 7C 24 18 "   // MOV [RSP+0x18], RDI
-    "55 "               // PUSH RBP
-    "48 8D 6C 24 ?? "   // LEA RBP, [RSP-??]
-    "48 81 EC ?? ?? ?? ?? " // SUB RSP, ??
-    "48 8B F9 "         // MOV RDI, RCX
-    "33 C0 "            // XOR EAX, EAX
-    "89 45 ?? "         // MOV [RBP+??], EAX
-    "48 8B 1D ?? ?? ?? ??"; // MOV RBX, [console_singleton]
-
-// FUN_141b07c30 — StringConstruct (builds engine string from C string)
-// Initializes the string struct and calls into the string assign function.
-static const char* PAT_STRING_CONSTRUCT =
-    "40 53 "            // PUSH RBX
-    "48 83 EC 20 "      // SUB RSP, 0x20
-    "33 C0 "            // XOR EAX, EAX
-    "48 C7 41 28 0F 00 00 00 " // MOV [RCX+0x28], 0xF  (SSO capacity)
-    "48 89 41 10 "      // MOV [RCX+0x10], RAX
-    "48 8B D9 "         // MOV RBX, RCX
-    "88 41 10 "         // MOV [RCX+0x10], AL
-    "49 C7 C0 FF FF FF FF"; // MOV R8, -1  (strlen sentinel)
-
-// FUN_14014c6e0 — StringDestruct (frees engine string)
-// Checks if heap-allocated (capacity >= 0x10), frees if needed, resets to SSO state.
-static const char* PAT_STRING_DESTRUCT =
-    "40 53 "            // PUSH RBX
-    "48 83 EC 20 "      // SUB RSP, 0x20
-    "48 83 79 28 10 "   // CMP [RCX+0x28], 0x10  (capacity vs SSO threshold)
-    "48 8B D9 "         // MOV RBX, RCX
-    "72 ?? "            // JC short (skip free if SSO)
-    "83 39 01 "         // CMP [RCX], 1  (ref count check)
-    "74 ??";            // JZ short (skip free if shared)
 
 // =========================================================================
 // Phase 1: nonblocking keyboard fallback
@@ -164,11 +125,13 @@ void console_observe_input(UINT msg, WPARAM wp, LPARAM lp) {
 // Phase 2: locating and verifying the engine functions
 // =========================================================================
 
-static uintptr_t locate(HMODULE exe, const char* name, const char* pattern) {
+static uintptr_t locate(HMODULE exe, const char* name, const char* pattern,
+                        bool* missing = nullptr) {
     std::string where;
     ScanResult r = scan_module_unique(exe, pattern, &where);
+    if (missing) *missing = r.matches == 0;
     if (r.matches == 0) {
-        ap_log("Console: %s pattern NOT FOUND", name);
+        if (!missing) ap_log("Console: %s pattern NOT FOUND", name);
         return 0;
     }
     if (r.matches > 1) {
@@ -300,16 +263,30 @@ static std::atomic<size_t> g_inFlight{0};
 // Public interface
 // =========================================================================
 
-EngineFunctions locate_engine() {
-    HMODULE exe = GetModuleHandleW(nullptr);
+EngineFunctions locate_engine(HMODULE exe) {
+    using namespace engine_patterns;
     if (!exe) return {};
     EngineFunctions engine;
     engine.execute = reinterpret_cast<decltype(engine.execute)>(
         locate(exe, "ExecuteCommand", PAT_EXECUTE_COMMAND));
-    engine.construct = reinterpret_cast<decltype(engine.construct)>(
-        locate(exe, "StringConstruct", PAT_STRING_CONSTRUCT));
-    engine.destruct = reinterpret_cast<decltype(engine.destruct)>(
-        locate(exe, "StringDestruct", PAT_STRING_DESTRUCT));
+    if (!engine.execute) {
+        ap_log("Console: Could not resolve ExecuteCommand. Falling back to Phase 1 (SendInput)");
+        return {};
+    }
+
+    // Preserve the original pair whenever its constructor is present.
+    // An ambiguous constructor must never select a different pair.
+    bool originalMissing = false;
+    auto construct = locate(exe, "StringConstruct", PAT_STRING_CONSTRUCT, &originalMissing);
+    if (originalMissing) {
+        construct = locate(exe, "StringConstruct (4.6.2)", PAT_STRING_CONSTRUCT_462);
+    }
+    if (construct) {
+        engine.construct = reinterpret_cast<decltype(engine.construct)>(construct);
+        engine.destruct = reinterpret_cast<decltype(engine.destruct)>(
+            originalMissing ? locate(exe, "StringDestruct (4.6.2)", PAT_STRING_DESTRUCT_462)
+                            : locate(exe, "StringDestruct", PAT_STRING_DESTRUCT));
+    }
     if (engine.complete()) return engine;
     ap_log("Console: Phase 2 pattern scan failed. Falling back to Phase 1 (SendInput)");
     return {};
